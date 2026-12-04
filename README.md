@@ -5,6 +5,16 @@ VMOS. Có khung nhỏ theo dõi đăng ký, mail tạm và OTP tự động. CAP
 CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, Node hay Termux
 để chạy.
 
+## Mới trong v1.4.0 — tự tạo mật khẩu VMOS
+
+- Sau khi đăng ký OTP, tool tự tạo mật khẩu VMOS ngẫu nhiên, yêu cầu mã xác minh
+  mới qua email và đặt mật khẩu cho tài khoản. Nếu bước này lỗi, tài khoản vẫn
+  được lưu; bấm **Tạo mật khẩu VMOS** hoặc **Tiếp tục** để thử lại.
+- Mật khẩu VMOS được che trong **Thông tin tài khoản**; dùng **Hiện MK VMOS**
+  để xem. **Copy thông tin TK** và file xuất tài khoản có cả mật khẩu VMOS.
+- Tài khoản VMOS cũ chưa có mật khẩu có thể dùng nút **Tạo mật khẩu VMOS** để
+  đặt bằng OTP email.
+
 ## Mới trong v1.3.0 — sửa kẹt sau CAPTCHA
 
 - Bổ sung nút kích hoạt DOM mà SDK Aliyun yêu cầu ngay cả khi mở bằng `show()`.
@@ -21,7 +31,7 @@ CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, 
   VMOS trả mã chờ `1013` thì tool kiểm tra OTP đã gửi gần đây, không báo nhầm
   thành đăng ký thất bại. Chỉ mã từ email VMOS và hộp thư đang dùng mới được đọc.
 
-Sau cập nhật, tải lại trang VMOS, kiểm tra tiêu đề **v1.3**, bấm **Tiếp tục**
+Sau cập nhật, tải lại trang VMOS, kiểm tra tiêu đề **v1.4**, bấm **Tiếp tục**
 với hộp thư đang lưu. Nếu Tampermonkey hỏi quyền mới `GM_addElement`, cấp quyền
 để nối cửa sổ CAPTCHA với tool. Không cần reset để tạo mail khác chỉ vì lỗi này.
 Lưu ý: thấy hình CAPTCHA hoàn tất chưa có nghĩa VMOS đã chấp nhận gửi email;
@@ -47,10 +57,10 @@ hãy theo dõi bước và mã lỗi trong nhật ký.
   **Bắt đầu** khi muốn tạo một hộp thư và đăng ký tài khoản mới; không tự lặp
   đăng ký. Reset không xóa tài khoản trên VMOS và không thay đổi điều kiện trial.
 - Sau khi VMOS xác nhận đăng ký, mục **Thông tin tài khoản** hiện email đăng
-  nhập, UID và thông tin mật khẩu. Luồng hiện tại đăng nhập bằng OTP, nên
-  **mật khẩu VMOS ghi “Chưa đặt”**. Mật khẩu hộp thư **Mail.tm** có nhãn riêng,
-  mặc định được che; dùng **Hiện MK mail** để xem, **Copy thông tin TK** để
-  sao chép email/UID/mật khẩu mail. Nội dung copy này không chứa token phiên.
+  nhập, UID và thông tin mật khẩu. Mật khẩu VMOS được tool tự tạo sau khi xác minh
+  OTP; mật khẩu hộp thư **Mail.tm** có nhãn riêng,
+  mặc định được che; dùng **Hiện MK mail** để xem. **Copy thông tin TK** sao chép
+  email, UID và hai mật khẩu; nội dung copy này không chứa token phiên.
 - Chọn tài khoản cũ trong danh sách **Đã lưu** để xem thông tin sau khi reset.
   Dùng **Xuất TK này** để giữ riêng tài khoản đang xem, **Xuất tất cả** để
   xuất cả lịch sử. **Xóa hết** xóa dữ liệu và lịch sử trên trình duyệt này.
