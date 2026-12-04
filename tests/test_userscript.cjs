@@ -1,0 +1,180 @@
+const {test} = require("node:test");
+const assert = require("node:assert/strict");
+const {Engine, ToolError, extractOTP, initial} = require("../vmos-trial.user.js");
+
+const delay = () => Promise.resolve();
+
+test("extractOTP accepts only a unique VMOS code from an allowed sender", () => {
+  assert.equal(extractOTP({from: {address: "no-reply@vmoscloud.com"},
+    subject: "Verification code: 012345", text: ""}), "012345");
+  assert.equal(extractOTP({from: {address: "no-reply@vmoscloud.com.evil.test"},
+    subject: "OTP: 012345", text: ""}), null);
+  assert.equal(extractOTP({from: {address: "no-reply@vmoscloud.com"},
+    subject: "012345 654321", text: ""}), null);
+});
+
+test("engine creates one mailbox, preserves state and sends a verified OTP", async () => {
+  let state = null;
+  const calls = [];
+  const engine = new Engine({
+    request: async options => {
+      const url = new URL(options.url);
+      calls.push({path: url.pathname, method: options.method, data: options.data});
+      if (url.hostname === "api.mail.tm" && url.pathname === "/domains") {
+        return {"hydra:member": [{domain: "example.test", isActive: true, isPrivate: false}]};
+      }
+      if (url.hostname === "api.mail.tm" && url.pathname === "/accounts") return {id: "id"};
+      if (url.hostname === "api.mail.tm" && url.pathname === "/token") return {token: "mail-token"};
+      if (url.hostname === "api.vmoscloud.com" && url.pathname === "/vcpcloud/api/user/checkEmail") return {code: 200, data: true};
+      if (url.hostname === "api.vmoscloud.com" && url.pathname === "/vcpcloud/api/sms/smsSend") return {code: 200, data: {}};
+      if (url.hostname === "api.vmoscloud.com" && url.pathname === "/vcpcloud/api/user/login") return {code: 200, data: {token: "vmos-token", userId: 7}};
+      if (url.hostname === "api.mail.tm" && url.pathname === "/messages") return {"hydra:member": [{id: "m1", createdAt: "2026-12-03T12:00:00Z"}]};
+      if (url.hostname === "api.mail.tm" && url.pathname === "/messages/m1") return {
+        from: {address: "notify@vmoscloud.com"}, createdAt: "2026-12-03T12:00:01Z",
+        subject: "Your verification code is 012345", text: ""
+      };
+      throw new Error("unexpected request " + options.url);
+    },
+    load: () => state,
+    save: value => { state = JSON.parse(JSON.stringify(value)); },
+    clear: () => { state = null; },
+    captcha: async submit => submit("proof"),
+    update: () => {}, now: () => 1796299200000, sleep: delay,
+    random: length => "a".repeat(length * 2)
+  });
+  await engine.run({terms: true, autoTrial: false});
+  assert.equal(engine.state.phase, "registered");
+  assert.equal(engine.state.session.userId, 7);
+  assert.equal(calls.filter(call => call.path === "/accounts").length, 1);
+  assert.equal(state.mailbox.address, engine.state.email);
+});
+
+test("a pending mailbox recovers only the saved inbox, never creates a second mailbox", async () => {
+  const saved = {...initial(), email: "vmos@example.test", mailbox: {
+    address: "vmos@example.test", password: "secret", createPending: true, created: false
+  }};
+  const calls = [];
+  const engine = new Engine({load: () => saved, save: () => {}, clear: () => {},
+    request: async options => {
+      calls.push(new URL(options.url).pathname);
+      if (options.url.endsWith("/token")) return {token: "recovered"};
+      throw new ToolError("Đã thử khôi phục đúng hộp thư");
+    }, captcha: async () => {}, update: () => {}});
+  await engine.run({terms: true, autoTrial: false});
+  assert.deepEqual(calls, ["/token", "/vcpcloud/api/user/checkEmail"]);
+  assert.equal(engine.state.mailbox.token, "recovered");
+  assert.equal(engine.state.mailbox.createPending, undefined);
+});
+
+test("session and claim errors are logged without secrets", async () => {
+  let saved = {...initial(), email: "a@example.test", mailbox: {address: "a@example.test", token: "mail-secret"},
+    session: {token: "vmos-secret", userId: 5}};
+  const engine = new Engine({load: () => saved, save: value => {saved = value;}, clear: () => {},
+    request: async options => {
+      if (options.url.includes("getUserInfo")) return {code: 200, data: {userId: 6}};
+      throw new Error("unexpected");
+    }, captcha: async () => {}, update: () => {}});
+  await engine.run({terms: true, trialOnly: true});
+  const logs = saved.logs.map(item => item.message).join(" ");
+  assert.match(logs, /không khớp/);
+  assert.doesNotMatch(logs, /secret/);
+});
+
+test("repeated execution is rejected while a run is active", async () => {
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const engine = new Engine({load: () => null, save: () => {}, clear: () => {},
+    request: async () => wait, captcha: async () => {}, update: () => {}});
+  const first = engine.run({terms: true, autoTrial: false});
+  assert.equal(engine.controller !== null, true);
+  const second = await engine.run({terms: true, autoTrial: false});
+  assert.equal(second, undefined);
+  release();
+  await first;
+});
+
+function sessionEngine(request, claimState = "none") {
+  let saved = {...initial(), terms: true, session: {userId: 7, token: "keep-private"}, claimState};
+  const engine = new Engine({load: () => saved,
+    save: value => { saved = JSON.parse(JSON.stringify(value)); }, clear: () => {},
+    request, captcha: async submit => submit("human-proof"), update: () => {}});
+  return engine;
+}
+
+test("free trial verifies identity and inventory then submits only once", async () => {
+  const claims = [];
+  const engine = sessionEngine(async options => {
+    const path = new URL(options.url).pathname;
+    assert.equal(options.headers.Token, "keep-private");
+    if (path.endsWith("getUserInfo")) return {code: 200, data: {userId: 7}};
+    if (path.endsWith("getNewUserGuideConfig_V2")) return {code: 200, data: {guideId: 12, showFloatBall: true}};
+    if (path.endsWith("getCountryList")) return {code: 200, data: [{deviceCount: 2, armCountryCode: "us"}]};
+    if (path.endsWith("getUserReceiveEquipment")) {
+      claims.push(JSON.parse(options.data));
+      return {code: 200, data: {}};
+    }
+    throw new Error("unexpected endpoint");
+  });
+  await engine.run({trialOnly: true});
+  await engine.run({trialOnly: true});
+  assert.deepEqual(claims, [{guideId: 12, countryCode: "us", captchaVerifyParam: "human-proof"}]);
+  assert.equal(engine.state.claimState, "done");
+  assert.doesNotMatch(JSON.stringify(engine.state.logs), /keep-private|human-proof/);
+});
+
+test("ambiguous trial timeout survives restart and never submits another claim", async () => {
+  const calls = [];
+  const engine = sessionEngine(async options => {
+    calls.push(options.url);
+    if (options.url.endsWith("getUserInfo")) return {code: 200, data: {userId: 7}};
+    if (options.url.endsWith("getNewUserGuideConfig_V2")) return {code: 200, data: {guideId: 12, showNewUserPop: true}};
+    if (options.url.endsWith("getCountryList")) return {code: 200, data: [{deviceCount: 1, armCountryCode: "us"}]};
+    throw new ToolError("Hết thời gian chờ");
+  });
+  await engine.run({trialOnly: true});
+  assert.equal(engine.state.claimState, "pending");
+  const previous = calls.length;
+  await engine.run({trialOnly: true});
+  assert.equal(calls.length, previous);
+});
+
+test("OTP polling skips stale or untrusted mail and observes cancellation", async () => {
+  const saved = {...initial(), requestedAt: Date.parse("2026-12-03T12:00:00Z"),
+    mailbox: {token: "mail-token"}};
+  const controller = new AbortController();
+  const engine = new Engine({load: () => saved, save: () => {}, clear: () => {},
+    now: () => saved.requestedAt,
+    request: async options => {
+      if (options.url.includes("?page=1")) return {"hydra:member": [{id: "old"}, {id: "fake"}]};
+      if (options.url.endsWith("/old")) return {from: {address: "a@vmoscloud.com"},
+        subject: "OTP: 123456", createdAt: "2026-12-02T12:00:00Z"};
+      return {from: {address: "a@attacker.test"}, subject: "OTP: 654321", createdAt: "2026-12-03T12:00:00Z"};
+    },
+    sleep: async () => { controller.abort(); }, captcha: async () => {}, update: () => {}});
+  await assert.rejects(engine.otp(controller.signal), {name: "AbortError"});
+});
+
+test("restart with an uncertain login sends no additional requests", async () => {
+  let count = 0;
+  const saved = {...initial(), terms: true, loginPending: true};
+  const engine = new Engine({load: () => saved, save: () => {}, clear: () => {},
+    request: async () => { count++; }, captcha: async () => {}, update: () => {}});
+  await engine.run();
+  assert.equal(count, 0);
+  assert.match(engine.state.logs.at(-1).message, /chưa rõ kết quả/);
+});
+
+test("explicit server rejection releases pending login and trial for a user retry", async () => {
+  const engine = sessionEngine(async options => {
+    if (options.url.endsWith("getUserInfo")) return {code: 200, data: {userId: 7}};
+    if (options.url.endsWith("getNewUserGuideConfig_V2")) return {code: 200, data: {guideId: 12, showFloatBall: true}};
+    if (options.url.endsWith("getCountryList")) return {code: 200, data: [{deviceCount: 1, armCountryCode: "us"}]};
+    return {code: 400, msg: "never-display-this-server-message"};
+  });
+  await engine.run({trialOnly: true});
+  assert.equal(engine.state.claimState, "none");
+  engine.state.session = null;
+  await assert.rejects(engine.login("012345", new AbortController().signal), ToolError);
+  assert.equal(engine.state.loginPending, false);
+  assert.doesNotMatch(JSON.stringify(engine.state.logs), /never-display|012345/);
+});

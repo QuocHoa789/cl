@@ -1,0 +1,628 @@
+// ==UserScript==
+// @name         VMOS Trial — Mail & Progress
+// @namespace    local.vmos-trial
+// @version      1.0.0
+// @description  Bảng nhỏ theo dõi đăng ký VMOS: Mail.tm, OTP tự động, nhận trial với CAPTCHA thủ công.
+// @match        https://cloud.vmoscloud.com/*
+// @match        https://www.vmoscloud.com/*
+// @run-at       document-idle
+// @noframes
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_setClipboard
+// @grant        unsafeWindow
+// @connect      api.mail.tm
+// @connect      api.vmoscloud.com
+// @homepageURL  https://www.vmoscloud.com/
+// @license      MIT
+// ==/UserScript==
+
+/* Mail provider: https://mail.tm/ — no API key required. */
+(() => {
+  "use strict";
+
+  const SITE = "https://cloud.vmoscloud.com";
+  const MAIL = "https://api.mail.tm";
+  const API = "https://api.vmoscloud.com/vcpcloud";
+  const KEY = "vmos-trial-state-v1";
+  const VMOS_PATHS = new Set([
+    "/api/user/checkEmail", "/api/sms/smsSend", "/api/user/login",
+    "/api/user/getUserInfo", "/api/newUserGuide/getNewUserGuideConfig_V2",
+    "/api/newUserGuide/getCountryList", "/api/newUserGuide/getUserReceiveEquipment"
+  ]);
+
+  class ToolError extends Error {}
+  const aborted = () => new DOMException("Đã dừng", "AbortError");
+  const check = signal => { if (signal?.aborted) throw aborted(); };
+  const pause = (ms, signal) => new Promise((resolve, reject) => {
+    check(signal);
+    const stop = () => { clearTimeout(timer); reject(aborted()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+    signal?.addEventListener("abort", stop, {once: true});
+  });
+  const initial = () => ({
+    version: 1, phase: "idle", email: "", mailbox: null, session: null,
+    requestedAt: 0, claimState: "none", terms: false, autoTrial: true, logs: []
+  });
+  const freshSecret = length => {
+    const bytes = new Uint8Array(length);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  };
+  const textHTML = html => {
+    if (typeof DOMParser === "undefined") return "";
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("script,style").forEach(node => node.remove());
+    return doc.body.textContent || "";
+  };
+
+  function extractOTP(message, parseHTML = textHTML) {
+    const address = message?.from?.address;
+    if (typeof address !== "string") return null;
+    const domain = address.slice(address.lastIndexOf("@") + 1).toLowerCase();
+    if (!address.includes("@") || !["vmoscloud.com", "vmos.com"].some(
+      allowed => domain === allowed || domain.endsWith("." + allowed))) return null;
+    const html = typeof message.html === "string" ? [message.html] : message.html || [];
+    const text = [message.subject, message.text,
+      ...(Array.isArray(html) ? html.filter(value => typeof value === "string").map(parseHTML) : [])
+    ].filter(value => typeof value === "string").join("\n");
+    const context = [...text.matchAll(
+      /(?:verification\s*code|verify\s*code|\botp\b|mã\s*xác\s*minh|验证码)[^0-9]{0,80}([0-9]{6})(?![0-9])/gi
+    )].map(match => match[1]);
+    const codes = new Set(context.length ? context : [...text.matchAll(/(?<![0-9])[0-9]{6}(?![0-9])/g)].map(match => match[0]));
+    return codes.size === 1 ? [...codes][0] : null;
+  }
+
+  function transport(options, signal) {
+    check(signal);
+    const url = new URL(options.url);
+    if (!["https://api.mail.tm", "https://api.vmoscloud.com"].includes(url.origin)) {
+      return Promise.reject(new ToolError("Địa chỉ API không được hỗ trợ."));
+    }
+    return new Promise((resolve, reject) => {
+      let handle, settled = false, timer;
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", stop);
+        if (error) reject(error); else resolve(value);
+      };
+      const stop = () => { finish(aborted()); handle?.abort(); };
+      signal?.addEventListener("abort", stop, {once: true});
+      // GM's fetch mode can ignore its timeout option on Chromium.
+      timer = setTimeout(() => {
+        finish(new ToolError("Hết thời gian chờ API; yêu cầu có thể đã được xử lý."));
+        handle?.abort();
+      }, 25000);
+      try {
+      handle = GM_xmlhttpRequest({
+        ...options, timeout: 25000, anonymous: true, redirect: "error",
+        onload(response) {
+          let finalOrigin;
+          try { finalOrigin = response.finalUrl ? new URL(response.finalUrl).origin : url.origin; }
+          catch { finish(new ToolError("API trả về địa chỉ không hợp lệ.")); return; }
+          if (finalOrigin !== url.origin) {
+            finish(new ToolError("API chuyển hướng ngoài máy chủ được cho phép."));
+            return;
+          }
+          if (response.status < 200 || response.status >= 300) {
+            finish(new ToolError(`${url.hostname}: HTTP ${response.status}.`));
+            return;
+          }
+          if ((response.responseText || "").length > 2097152) {
+            finish(new ToolError("Phản hồi API quá lớn."));
+            return;
+          }
+          try {
+            const result = JSON.parse(response.responseText);
+            if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error();
+            finish(null, result);
+          } catch {
+            finish(new ToolError("API không trả về JSON hợp lệ."));
+          }
+        },
+        ontimeout: () => finish(new ToolError("Hết thời gian chờ API; yêu cầu có thể đã được xử lý.")),
+        onerror: () => finish(new ToolError("Không kết nối được API. Kiểm tra mạng/quyền Tampermonkey.")),
+        onabort: () => finish(aborted())
+      });
+      } catch {
+        finish(new ToolError("Không gọi được API Tampermonkey. Kiểm tra quyền kết nối của script."));
+      }
+      if (signal?.aborted) stop();
+    });
+  }
+
+  class Engine {
+    constructor({request, load, save, clear, captcha, update = () => {},
+      now = Date.now, sleep = pause, random = freshSecret, parseHTML = textHTML}) {
+      Object.assign(this, {request, save, clear, captcha, update, now, sleep, random, parseHTML});
+      const saved = load();
+      this.state = saved?.version === 1 ? {...initial(), ...saved} : initial();
+      this.state.logs = Array.isArray(this.state.logs) ? this.state.logs.slice(-40) : [];
+      this.controller = null;
+    }
+
+    emit() { this.update(this.state, !!this.controller); }
+    persist() {
+      try { this.save(this.state); }
+      catch { throw new ToolError("Không lưu được tiến trình trong Tampermonkey; đã dừng."); }
+      this.emit();
+    }
+    log(message, phase) {
+      if (phase) this.state.phase = phase;
+      this.state.logs.push({time: this.now(), message});
+      this.state.logs = this.state.logs.slice(-40);
+      this.persist();
+    }
+    stop() { this.controller?.abort(); }
+    reset() {
+      if (this.controller) throw new ToolError("Bấm Dừng trước khi xóa dữ liệu.");
+      this.clear();
+      this.state = initial();
+      this.emit();
+    }
+
+    async mail(path, body, signal, token) {
+      if (!/^\/(?:domains|accounts|token|messages(?:\/[A-Za-z0-9%._~-]+)?)(?:\?page=1)?$/.test(path)) {
+        throw new ToolError("Đường dẫn Mail.tm không hợp lệ.");
+      }
+      const headers = {Accept: "application/ld+json", "Content-Type": "application/json"};
+      if (token) headers.Authorization = "Bearer " + token;
+      return this.request({url: MAIL + path, method: body === undefined ? "GET" : "POST",
+        headers, ...(body === undefined ? {} : {data: JSON.stringify(body)})}, signal);
+    }
+
+    async vmos(path, body, signal, {auth = false, raw = false} = {}) {
+      const base = path.split("?")[0];
+      if (!VMOS_PATHS.has(base)) throw new ToolError("Đường dẫn VMOS không hợp lệ.");
+      const headers = {
+        "Content-Type": "application/json", "Accept-Language": "en", clientType: "web",
+        "X-Tenant": "vmoscloud", registrationClientType: "h5", channel: "web"
+      };
+      if (auth) {
+        const session = this.state.session;
+        if (!session?.token || !session.userId) throw new ToolError("Chưa có phiên VMOS.");
+        headers.Token = session.token;
+        headers.userId = String(session.userId);
+      }
+      const result = await this.request({url: API + path,
+        method: body === undefined ? "GET" : "POST", headers,
+        ...(body === undefined ? {} : {data: JSON.stringify(body)})}, signal);
+      if (result.code !== 200) {
+        // Only print the numeric error code, never API messages or tokens.
+        const code = Number.isSafeInteger(result.code) ? result.code : "unknown";
+        const error = new ToolError(`VMOS từ chối (code=${code}). Kiểm tra ưu đãi, CAPTCHA hoặc tên miền mail.`);
+        error.retryable = true;
+        throw error;
+      }
+      return raw ? result : result.data;
+    }
+
+    async mailbox(signal) {
+      if (!this.state.mailbox) {
+        this.log("Lấy tên miền Mail.tm…", "mail");
+        const result = await this.mail("/domains", undefined, signal);
+        check(signal);
+        const domain = result["hydra:member"]?.find(item => item.isActive === true &&
+          !item.isPrivate && typeof item.domain === "string" && /^[a-z0-9.-]+$/i.test(item.domain));
+        if (!domain) throw new ToolError("Mail.tm chưa có tên miền công khai khả dụng.");
+        this.state.mailbox = {address: `vmos${this.random(8)}@${domain.domain}`,
+          password: this.random(24), created: false};
+        this.state.email = this.state.mailbox.address;
+        // Save credentials before sending: an interrupted POST must never create a second inbox.
+        this.persist();
+        this.state.mailbox.createPending = true;
+        this.persist();
+        await this.mail("/accounts", {
+          address: this.state.email, password: this.state.mailbox.password
+        }, signal);
+        this.state.mailbox.created = true;
+        delete this.state.mailbox.createPending;
+        this.persist();
+        check(signal);
+        this.log("Đã tạo hộp thư tạm.");
+      }
+      const mailbox = this.state.mailbox;
+      // If account creation timed out, authenticate the saved address to recover
+      // that same inbox. Never repeat POST /accounts on resume.
+      const result = await this.mail("/token", {address: mailbox.address, password: mailbox.password}, signal);
+      if (typeof result.token !== "string" || !result.token) {
+        throw new ToolError("Không mở được hộp thư đã lưu. Không tự tạo hộp thư khác.");
+      }
+      mailbox.token = result.token;
+      mailbox.created = true;
+      delete mailbox.createPending;
+      this.persist();
+      check(signal);
+    }
+
+    async sendCode(signal) {
+      const available = await this.vmos("/api/user/checkEmail?mobilePhone=" +
+        encodeURIComponent(this.state.email), undefined, signal);
+      check(signal);
+      if (available !== true) {
+        throw new ToolError("Email đã đăng ký hoặc chưa được VMOS chấp nhận. Kiểm tra trên website.");
+      }
+      this.log("Giải CAPTCHA gửi OTP trong cửa sổ Aliyun.", "captcha");
+      await this.captcha(async proof => {
+        check(signal);
+        this.state.requestedAt = this.now();
+        this.state.phase = "sending";
+        this.persist();
+        await this.vmos("/api/sms/smsSend", {
+          smsType: 2, mobilePhone: this.state.email, captchaVerifyParam: proof
+        }, signal);
+        this.log("VMOS đã chấp nhận gửi OTP.", "otp");
+      }, signal);
+      check(signal);
+    }
+
+    async otp(signal) {
+      this.log("Đợi mail VMOS, tự đọc OTP (tối đa 3 phút)…", "otp");
+      const deadline = this.now() + 180000;
+      const seen = new Set();
+      while (this.now() < deadline) {
+        check(signal);
+        const result = await this.mail("/messages?page=1", undefined, signal, this.state.mailbox.token);
+        check(signal);
+        for (const summary of (result["hydra:member"] || [])) {
+          if (typeof summary.id !== "string" || seen.has(summary.id)) continue;
+          const detail = await this.mail("/messages/" + encodeURIComponent(summary.id),
+            undefined, signal, this.state.mailbox.token);
+          check(signal);
+          seen.add(summary.id);
+          const received = Date.parse(detail.createdAt || summary.createdAt || "");
+          if (!Number.isFinite(received) || received < this.state.requestedAt - 5000) continue;
+          const code = extractOTP(detail, this.parseHTML);
+          if (code) return code;
+        }
+        await this.sleep(Math.min(5000, Math.max(0, deadline - this.now())), signal);
+      }
+      throw new ToolError("Hết thời gian chờ OTP. Dùng Gửi lại OTP sau khi kiểm tra CAPTCHA và hộp thư.");
+    }
+
+    async login(code, signal) {
+      this.log("Đã đọc OTP; đang hoàn tất đăng ký…", "login");
+      // Do not repeat a possibly completed login after navigation or network failure.
+      this.state.loginPending = true;
+      this.persist();
+      let session;
+      try {
+        session = await this.vmos("/api/user/login", {
+          mobilePhone: this.state.email, loginType: 0, verifyCode: code, channel: "web"
+        }, signal);
+      } catch (error) {
+        if (error?.retryable) {
+          this.state.loginPending = false;
+          this.persist();
+        }
+        throw error;
+      }
+      if (typeof session?.token !== "string" || !session.token || !session.userId) {
+        throw new ToolError("VMOS chưa trả về phiên hợp lệ; kiểm tra tài khoản trên website.");
+      }
+      this.state.session = {token: session.token, userId: session.userId, email: this.state.email};
+      this.state.loginPending = false;
+      this.log("Đã đăng ký/đăng nhập thành công; phiên đã lưu trong Tampermonkey.", "registered");
+      check(signal);
+    }
+
+    async trial(signal) {
+      if (this.state.claimState === "done") {
+        this.log("Máy trial đã được VMOS xác nhận trước đó.", "done");
+        return;
+      }
+      if (this.state.claimState === "pending") {
+        throw new ToolError("Lần nhận máy trước chưa rõ kết quả. Mở tài khoản để kiểm tra, không tự gửi lại.");
+      }
+      this.log("Kiểm tra tài khoản, ưu đãi và máy còn trống…", "trial");
+      const user = await this.vmos("/api/user/getUserInfo", undefined, signal, {auth: true});
+      check(signal);
+      if (String(user?.userId) !== String(this.state.session.userId)) {
+        throw new ToolError("Phiên đã hết hạn hoặc không khớp tài khoản.");
+      }
+      const offer = await this.vmos("/api/newUserGuide/getNewUserGuideConfig_V2", undefined, signal, {auth: true});
+      check(signal);
+      if (!offer?.guideId || !(offer.showNewUserPop || offer.showFloatBall)) {
+        throw new ToolError("Tài khoản chưa có ưu đãi nhận máy miễn phí đang khả dụng.");
+      }
+      const countries = await this.vmos("/api/newUserGuide/getCountryList", undefined, signal, {auth: true});
+      check(signal);
+      const country = Array.isArray(countries) && countries.find(item =>
+        typeof item.deviceCount === "number" && item.deviceCount > 0 && item.armCountryCode);
+      if (!country) throw new ToolError("Hiện chưa có máy trial còn trống.");
+      this.log("Còn máy trial. Giải CAPTCHA thứ hai để nhận máy.", "trial-captcha");
+      await this.captcha(async proof => {
+        check(signal);
+        this.state.claimState = "pending";
+        this.log("Đang gửi yêu cầu nhận máy miễn phí…", "claim");
+        try {
+          await this.vmos("/api/newUserGuide/getUserReceiveEquipment", {
+            guideId: offer.guideId, countryCode: country.armCountryCode, captchaVerifyParam: proof
+          }, signal, {auth: true});
+        } catch (error) {
+          // A server response means this proof was rejected; a network timeout may
+          // have completed the claim and must remain pending for manual checking.
+          if (error?.retryable) this.state.claimState = "none";
+          throw error;
+        }
+        this.state.claimState = "done";
+        this.log("VMOS đã xác nhận nhận máy. Bấm Mở tài khoản để xem.", "done");
+      }, signal);
+      check(signal);
+    }
+
+    async run({terms = false, autoTrial = true, resend = false, trialOnly = false} = {}) {
+      if (this.controller) return;
+      if (!terms && !this.state.terms) throw new ToolError("Đọc và đánh dấu đồng ý điều khoản trước khi bắt đầu.");
+      this.controller = new AbortController();
+      const signal = this.controller.signal;
+      try {
+        this.state.terms = true;
+        this.state.autoTrial = autoTrial;
+        this.persist();
+        if (!this.state.session) {
+          if (trialOnly) throw new ToolError("Chưa có tài khoản đã đăng ký trong tool.");
+          if (this.state.loginPending) {
+            throw new ToolError("Lần gửi OTP trước chưa rõ kết quả. Đăng nhập trên website để kiểm tra; không tự gửi lại.");
+          }
+          await this.mailbox(signal);
+          if (resend || !this.state.requestedAt) {
+            if (resend && this.now() - this.state.requestedAt < 60000) {
+              throw new ToolError("Chờ đủ 60 giây trước khi yêu cầu gửi lại OTP.");
+            }
+            await this.sendCode(signal);
+          }
+          const code = await this.otp(signal);
+          check(signal);
+          await this.login(code, signal);
+        }
+        if (autoTrial || trialOnly) await this.trial(signal);
+      } catch (error) {
+        if (signal.aborted || error.name === "AbortError") {
+          this.log("Đã dừng. Có thể tiếp tục từ tiến trình đã lưu; yêu cầu vừa gửi có thể đã được xử lý.");
+        } else {
+          this.log(error instanceof ToolError ? error.message : "Không thể tiếp tục; API hoặc trang có thể đã thay đổi.");
+        }
+      } finally {
+        this.controller = null;
+        this.emit();
+      }
+    }
+  }
+
+  function createCaptcha(page, mount, notify) {
+    return (submit, signal) => new Promise((resolve, reject) => {
+      check(signal);
+      let instance, finished = false, submitted = false;
+      const cleanup = () => {
+        signal.removeEventListener("abort", stop);
+        if (instance?.destroyCaptcha) instance.destroyCaptcha(); else instance?.hide?.();
+        notify(null);
+        mount.replaceChildren();
+      };
+      const finish = (error) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        if (error) reject(error); else resolve();
+      };
+      const stop = () => finish(aborted());
+      signal.addEventListener("abort", stop, {once: true});
+      // A cancelled/closed popup remains reopenable from the panel.
+      notify(() => instance?.show());
+      (async () => {
+        if (typeof page.initAliyunCaptcha !== "function") {
+          await new Promise((loaded, failed) => {
+            const script = document.createElement("script");
+            let timer;
+            const done = error => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", cancel);
+              script.onload = script.onerror = null;
+              if (error) { script.remove(); failed(error); } else loaded();
+            };
+            const cancel = () => done(aborted());
+            script.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
+            script.onload = () => done();
+            script.onerror = () => done(new ToolError("Không tải được CAPTCHA Aliyun; kiểm tra chặn script."));
+            timer = setTimeout(() => done(new ToolError("Tải CAPTCHA quá lâu; thử lại sau.")), 25000);
+            signal.addEventListener("abort", cancel, {once: true});
+            document.head.append(script);
+          });
+        }
+        check(signal);
+        if (typeof page.initAliyunCaptcha !== "function") throw new ToolError("Không truy cập được CAPTCHA của trang.");
+        page.initAliyunCaptcha({
+          SceneId: "5jvar3wp", prefix: "69r0rc", mode: "popup",
+          element: "#" + mount.id, region: "sgp", language: "en",
+          slideStyle: {width: Math.min(360, window.innerWidth - 40), height: 40},
+          getInstance(value) {
+            if (finished || signal.aborted) { value.destroyCaptcha?.(); return; }
+            instance = value;
+            notify(() => instance.show());
+            instance.show();
+          },
+          async captchaVerifyCallback(proof) {
+            if (finished || submitted || !proof || signal.aborted) return {captchaResult: false};
+            submitted = true;
+            try {
+              await submit(proof);
+              // Defer destruction until Aliyun receives the business result.
+              setTimeout(() => finish(), 0);
+              return {captchaResult: true};
+            } catch (error) {
+              setTimeout(() => finish(error), 0);
+              return {captchaResult: false};
+            }
+          },
+          onBizResultCallback() {}
+        });
+      })().catch(finish);
+    });
+  }
+
+  function install() {
+    if (window.top !== window.self || document.getElementById("vmos-trial-panel")) return;
+    const host = document.createElement("div");
+    host.id = "vmos-trial-panel";
+    host.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147480000;font:13px system-ui,sans-serif";
+    const shadow = host.attachShadow({mode: "closed"});
+    // Static markup only. API strings, email and logs are inserted through textContent.
+    shadow.innerHTML = `
+      <style>
+        :host{color-scheme:light;color:#17243b;font:13px system-ui,sans-serif}
+        *{box-sizing:border-box}button,input{font:inherit}button{cursor:pointer}
+        .box{width:min(320px,calc(100vw - 24px));background:#fff;border:1px solid #dbe4f0;border-radius:14px;box-shadow:0 8px 32px #10244330;overflow:hidden}
+        header{display:flex;align-items:center;gap:8px;background:#183d75;color:#fff;padding:11px 12px}
+        header strong{flex:1}header button{background:#ffffff20;color:white;border:0;border-radius:6px;padding:3px 9px}
+        .body{padding:12px;max-height:min(620px,75vh);overflow:auto}.body[hidden]{display:none}
+        p{margin:0 0 9px;line-height:1.45}.muted{font-size:11px;color:#536176}a{color:#1758b6}
+        label{display:flex;align-items:flex-start;gap:6px;margin:8px 0;font-size:12px;line-height:1.4}
+        input{accent-color:#1c63c5}#email{display:block;overflow-wrap:anywhere;font-weight:600;user-select:all;padding:7px;background:#eef4fc;border-radius:6px;margin-bottom:6px}
+        ol{list-style:none;margin:10px 0;padding:0;display:flex;gap:4px;flex-wrap:wrap}
+        li{font-size:11px;border:1px solid #d5deec;padding:3px 6px;border-radius:20px;color:#69768b}
+        li[data-state=active]{background:#e5efff;border-color:#2971d4;color:#164780}li[data-state=done]{background:#e8f6ec;border-color:#b9ddc4;color:#23683b}
+        #status{font-size:12px;min-height:34px}#logs{height:110px;overflow:auto;background:#f5f7fb;border-radius:6px;padding:7px;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+        .buttons{display:flex;gap:6px;flex-wrap:wrap;margin:9px 0}button{border:1px solid #cbd7e8;background:white;color:#163d70;border-radius:7px;padding:7px 9px}
+        button.primary{background:#1b63c8;color:white;border-color:#1b63c8}button:disabled{opacity:.45;cursor:default}button:focus-visible,a:focus-visible{outline:2px solid #e89d20;outline-offset:2px}
+        #captcha{background:#fff4dc;border-color:#e6bc62}footer{display:flex;justify-content:space-between;gap:8px;margin-top:9px;font-size:11px}details{margin-top:6px}summary{cursor:pointer}
+      </style>
+      <section class="box" aria-label="VMOS Trial">
+        <header><strong>VMOS Trial <small>v1.0</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <div class="body" id="body">
+          <p class="muted">Mail + OTP tự động · CAPTCHA bạn tự giải.</p>
+          <span id="email">Chưa tạo email</span>
+          <ol aria-label="Tiến trình"><li>Mail</li><li>CAPTCHA</li><li>OTP</li><li>Đăng ký</li><li>Trial</li></ol>
+          <p id="status" role="status" aria-live="polite">Sẵn sàng.</p>
+          <label><input id="terms" type="checkbox"><span>Tôi đồng ý <a href="https://www.vmoscloud.com/tos/user.html" target="_blank" rel="noopener noreferrer">điều khoản VMOS</a> và <a href="https://www.vmoscloud.com/tos/privacy-policy.html" target="_blank" rel="noopener noreferrer">quyền riêng tư</a>.</span></label>
+          <label><input id="autoTrial" type="checkbox" checked><span>Nhận trial nếu tài khoản đủ điều kiện</span></label>
+          <div class="buttons"><button class="primary" id="start">Bắt đầu</button><button id="stop" disabled>Dừng</button><button id="captcha" hidden>Mở CAPTCHA</button></div>
+          <div class="buttons"><button id="resend" disabled>Gửi lại OTP</button><button id="trial" disabled>Nhận trial</button><button id="open" disabled>Mở tài khoản</button></div>
+          <details open><summary>Nhật ký tiến trình</summary><div id="logs" role="log" aria-live="off"></div></details>
+          <footer><a href="https://mail.tm/" target="_blank" rel="noopener noreferrer">Mail bởi Mail.tm</a><span><button id="copy" disabled>Copy mail</button> <button id="export" disabled>Xuất</button> <button id="clear">Xóa</button></span></footer>
+          <p class="muted" style="margin:8px 0 0">Mail tạm có thể bị VMOS từ chối. Tài khoản, hộp thư và tiến trình chỉ lưu trong Tampermonkey trên trình duyệt này.</p>
+        </div>
+      </section>`;
+    document.body.append(host);
+    const el = id => shadow.getElementById(id);
+    // Aliyun needs a regular DOM element, outside the shadow tree.
+    const mount = document.createElement("div");
+    mount.id = "vmos-tm-captcha-" + freshSecret(6);
+    document.body.append(mount);
+    let reopen = null;
+    const cloud = location.origin === SITE;
+    const engine = new Engine({
+      request: transport,
+      load: () => GM_getValue(KEY, null),
+      save: state => GM_setValue(KEY, JSON.parse(JSON.stringify(state))),
+      clear: () => GM_deleteValue(KEY),
+      captcha: createCaptcha(typeof unsafeWindow === "undefined" ? window : unsafeWindow, mount, fn => {
+        reopen = fn;
+        el("captcha").hidden = !fn;
+        // Keep Aliyun's modal above the helper, including narrow phone screens.
+        host.style.zIndex = fn ? "1000" : "2147480000";
+      }),
+      update(state, busy) {
+        el("email").textContent = state.email || "Chưa tạo email";
+        const last = state.logs.at(-1)?.message;
+        el("status").textContent = last || (cloud ? "Sẵn sàng. Bấm Bắt đầu để tạo mail." : "Mở VMOS Cloud để bắt đầu.");
+        el("logs").textContent = state.logs.map(log =>
+          new Date(log.time).toLocaleTimeString() + "  " + log.message).join("\n");
+        el("logs").scrollTop = el("logs").scrollHeight;
+        el("start").textContent = cloud ? (state.mailbox ? "Tiếp tục" : "Bắt đầu") : "Mở VMOS Cloud";
+        el("start").disabled = busy || (cloud && state.claimState === "done");
+        el("stop").disabled = !busy;
+        el("resend").disabled = busy || !cloud || !state.mailbox || !!state.session || !!state.loginPending;
+        el("trial").disabled = busy || !cloud || !state.session || state.claimState !== "none";
+        el("open").disabled = busy || !cloud || !state.session;
+        el("copy").disabled = !state.email;
+        el("export").disabled = busy || !state.mailbox;
+        el("clear").disabled = busy || !cloud;
+        el("terms").disabled = busy || state.terms;
+        el("autoTrial").disabled = busy;
+        const phaseIndex = {idle: -1, mail: 0, captcha: 1, sending: 1, otp: 2,
+          login: 3, registered: 3, trial: 4, "trial-captcha": 4, claim: 4, done: 5}[state.phase] ?? -1;
+        shadow.querySelectorAll("li").forEach((item, index) => {
+          item.dataset.state = index < phaseIndex || (index === 3 && state.session) ? "done"
+            : index === phaseIndex ? "active" : "waiting";
+        });
+      }
+    });
+    el("terms").checked = engine.state.terms;
+    el("autoTrial").checked = engine.state.autoTrial;
+    engine.emit();
+    const report = error => {
+      el("status").textContent = error instanceof ToolError ? error.message : "Không thể thực hiện thao tác.";
+    };
+    const run = async options => {
+      if (!cloud) { location.assign(SITE + "/"); return; }
+      try {
+        if (!navigator.locks?.request) throw new ToolError("Trình duyệt chưa hỗ trợ khóa tác vụ; dùng Chrome/Firefox phiên bản mới.");
+        await navigator.locks.request("vmos-trial-userscript", {ifAvailable: true}, async lock => {
+          if (!lock) throw new ToolError("Tool đang chạy ở tab VMOS khác. Dừng tab đó trước.");
+          // Reload checkpoints written by another tab before doing anything.
+          const saved = GM_getValue(KEY, null);
+          if (saved?.version === 1 && !engine.controller) engine.state = {...initial(), ...saved};
+          await engine.run({terms: el("terms").checked, autoTrial: el("autoTrial").checked, ...options});
+        });
+      } catch (error) { report(error); }
+    };
+    el("start").onclick = () => run();
+    el("stop").onclick = () => engine.stop();
+    el("resend").onclick = () => run({resend: true});
+    el("trial").onclick = () => run({trialOnly: true});
+    el("captcha").onclick = () => reopen?.();
+    el("fold").onclick = () => {
+      el("body").hidden = !el("body").hidden;
+      el("fold").textContent = el("body").hidden ? "+" : "−";
+      el("fold").setAttribute("aria-expanded", String(!el("body").hidden));
+    };
+    el("copy").onclick = () => {
+      try { GM_setClipboard(engine.state.email, "text"); }
+      catch { report(new ToolError("Không chép được mail; chọn và sao chép địa chỉ trong khung.")); }
+    };
+    el("open").onclick = () => {
+      const session = engine.state.session;
+      if (!session || engine.controller) return;
+      if (!confirm("Mở tài khoản " + engine.state.email + " trong tab này? Tài khoản VMOS đang mở sẽ được chuyển sang tài khoản này.")) return;
+      try {
+        localStorage.setItem("token", session.token);
+        localStorage.setItem("userId", String(session.userId));
+        location.assign(SITE + "/");
+      } catch { report(new ToolError("Không lưu được phiên vào trang VMOS.")); }
+    };
+    el("export").onclick = () => {
+      const state = engine.state;
+      const blob = new Blob([JSON.stringify({email: state.email, mailbox: state.mailbox,
+        session: state.session, claimState: state.claimState}, null, 2)], {type: "application/json"});
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "vmos-account-" + Date.now() + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      el("status").textContent = "Đã xuất file có mật khẩu mail và token. Giữ riêng file này.";
+    };
+    el("clear").onclick = async () => {
+      if (!confirm("Xóa dữ liệu tool trên trình duyệt này? Hãy xuất tài khoản trước nếu cần giữ lại.")) return;
+      try {
+        await navigator.locks.request("vmos-trial-userscript", {ifAvailable: true}, lock => {
+          if (!lock) throw new ToolError("Tab khác đang chạy tool; chưa xóa dữ liệu.");
+          engine.reset();
+          el("terms").checked = false;
+          el("autoTrial").checked = true;
+        });
+      } catch (error) { report(error); }
+    };
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {Engine, ToolError, extractOTP, transport, createCaptcha, initial, install, KEY};
+  } else {
+    install();
+  }
+})();

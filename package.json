@@ -1,0 +1,15 @@
+{
+  "name": "vmos-trial-userscript",
+  "private": true,
+  "version": "1.0.0",
+  "description": "VMOS Tampermonkey helper, manual CAPTCHA and temporary mailbox",
+  "scripts": {
+    "test": "node --test tests/*.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "jsdom": "^31.0.1"
+  }
+}

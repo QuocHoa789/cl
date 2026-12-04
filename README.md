@@ -1,0 +1,152 @@
+# VMOS Trial — JavaScript / Tampermonkey
+
+File chính: **`vmos-trial.user.js`**, chạy trực tiếp bằng Tampermonkey trên web
+VMOS. Có khung nhỏ theo dõi đăng ký, mail tạm và OTP tự động. CAPTCHA đăng ký và
+CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, Node hay Termux
+để chạy.
+
+## Dùng trực tiếp trên web bằng Tampermonkey
+
+1. Cài [Tampermonkey](https://www.tampermonkey.net/) trong trình duyệt có hỗ trợ
+   tiện ích này. Trên điện thoại cần trình duyệt hỗ trợ userscript/Tampermonkey;
+   không phải mọi trình duyệt Android đều cài được extension.
+2. Mở file [vmos-trial.user.js](./vmos-trial.user.js), copy toàn bộ nội dung,
+   tạo userscript mới trong Tampermonkey rồi dán và lưu. Metadata của script chỉ
+   cho phép chạy trên `cloud.vmoscloud.com` và `www.vmoscloud.com`; Tampermonkey
+   có thể hỏi quyền kết nối Mail.tm/VMOS. Chỉ chấp nhận hai máy chủ API này.
+   Nếu Chrome không chạy userscript, kiểm tra tùy chọn **Allow User Scripts**
+   trong phần quản lý tiện ích hoặc **Developer mode**, theo phiên bản trình
+   duyệt và hướng dẫn Tampermonkey.
+3. Mở <https://cloud.vmoscloud.com/>. Khung **VMOS Trial** nhỏ ở góc phải dưới
+   là giao diện của tool. Tick điều khoản, bấm **Bắt đầu**, rồi giải CAPTCHA
+   Aliyun khi khung yêu cầu. Tool tự tạo Mail.tm, gửi OTP, đọc email và đăng ký.
+4. Nếu đủ điều kiện, tool tự mở CAPTCHA nhận máy. Giải CAPTCHA đó; tool gửi một
+   yêu cầu nhận máy miễn phí duy nhất rồi hiển thị kết quả. Bấm **Mở tài khoản**
+   để chuyển tab VMOS sang tài khoản vừa đăng ký.
+
+Khung giữ tiến trình trong `GM_setValue`, nên tải lại trang vẫn theo dõi được:
+email, bước hiện tại, nhật ký, phiên VMOS và trạng thái nhận máy. Có **Dừng**,
+**Tiếp tục**, **Gửi lại OTP**, **Nhận trial**, **Xuất** và **Xóa**. Chỉ một tab
+được chạy cùng lúc trên VMOS Cloud. Trang chủ `www.vmoscloud.com` chỉ hiện bảng
+để mở VMOS Cloud; đăng ký chạy trên `cloud.vmoscloud.com`. Tool dùng Web Locks
+để tránh chạy hai tab; nếu trình duyệt thiếu Web Locks, tool báo lỗi.
+Nếu mạng lỗi sau khi gửi OTP đăng nhập hoặc yêu cầu nhận máy, tool sẽ không tự
+gửi lại để tránh tạo yêu cầu trùng; hãy kiểm tra tài khoản trước.
+Nút **Xuất** tạo file có mật khẩu hộp thư và token VMOS, cần giữ riêng.
+
+Nếu đóng CAPTCHA, dùng **Mở CAPTCHA** trong khung để mở lại. Nút **−** trên
+thanh tiêu đề thu gọn bảng; **+** mở lại. Bản này chạy một tiến trình tài khoản
+mỗi lần. Dữ liệu vẫn còn sau khi đóng hoặc tải lại trang, nhưng việc đọc OTP
+chỉ chạy khi tab đang mở và tiến trình hoạt động; bấm **Tiếp tục** để chạy lại.
+
+Userscript không tự giải CAPTCHA và không đọc mật khẩu Google/email cá nhân.
+VMOS có thể từ chối mail tạm hoặc không cấp trial. Khi bị từ chối, tool dừng và
+báo trong nhật ký; dùng giao diện chính thức của VMOS nếu cần email cá nhân.
+Đoạn script không cần truy cập tài khoản Google của bạn.
+
+Khung dùng Shadow DOM để tách kiểu chữ/màu với trang VMOS; dữ liệu API chỉ được
+đưa lên giao diện bằng `textContent`. Mật khẩu mail/token không xuất hiện trong
+nhật ký. **Mở tài khoản** là thao tác chủ động chuyển tài khoản đang mở trong
+tab, có hộp xác nhận. **Xóa** chỉ xóa dữ liệu của tool, không xóa tài khoản trên
+VMOS hay hộp thư ở Mail.tm. Đừng xóa dữ liệu trước khi xuất nếu cần giữ lại.
+
+## Bản Python cũ trên Termux
+
+Các file Python được giữ để dùng độc lập khi cần. Chúng không phải thành phần
+phụ thuộc của userscript.
+
+```sh
+cd ~/vmos-trial
+python vmos_trial.py auto --copy
+```
+
+Nếu Termux chưa có Python: `pkg install python`. `--copy` dùng
+`termux-clipboard-set` nếu có Termux:API; nếu chưa có, tool vẫn chạy và lưu file
+để bạn sao chép thủ công. Không cần cài Termux:API để sử dụng tool.
+
+1. Chấp nhận điều khoản khi tool hỏi. Tool tạo một hộp thư qua
+   [Mail.tm](https://mail.tm/) và in địa chỉ email.
+2. Trang VMOS được mở. Nhập địa chỉ email đó trên website, tiếp tục và giải
+   CAPTCHA gửi mã. **Không nhập OTP trên website**: tool đang đợi email trên
+   Termux và sẽ tự gửi OTP để hoàn tất đăng ký. Thời gian mặc định là 180 giây;
+   dùng `--otp-timeout 300` nếu cần thêm thời gian.
+3. Sau khi lưu phiên, tool kiểm tra tài khoản có ưu đãi nhận máy và máy còn trống.
+   Nếu có, tool tạo file `trial-bookmarklet-....txt`. File được chép vào clipboard
+   khi `--copy` dùng được; nếu không, chạy lệnh `cat 'đường-dẫn-file'` mà tool in
+   rồi sao chép toàn bộ dòng bắt đầu bằng `javascript:`.
+4. Trên Chrome Android, lưu một dấu trang bất kỳ, đặt tên **VMOS trial**, chọn
+   sửa dấu trang và thay URL bằng toàn bộ dòng vừa sao chép. Mở
+   <https://cloud.vmoscloud.com/>, gõ **VMOS trial** trên thanh địa chỉ và chọn
+   kết quả dấu trang đó. Chỉ gõ tên trong ô tìm kiếm của trang sẽ không chạy.
+5. Khung hỗ trợ xuất hiện trong trang VMOS. Bấm **Giải CAPTCHA nhận máy** và tự
+   giải CAPTCHA. Đoạn hỗ trợ tự chọn vùng còn máy và gửi yêu cầu nhận miễn phí.
+   Khi VMOS xác nhận thành công, bấm **Mở tài khoản** để xem máy của tài khoản vừa
+   tạo. Thao tác này chuyển tài khoản đang mở trong Chrome sang tài khoản đó.
+
+Nếu trình duyệt chặn bookmarklet hoặc trang thay đổi, đăng nhập và nhận trial
+bằng giao diện VMOS. Chrome có thể xóa tiền tố `javascript:` khi dán trực tiếp
+vào thanh địa chỉ; dùng dấu trang như các bước trên. Chưa kiểm tra trực tiếp các
+bước trình duyệt trên điện thoại này.
+
+Các lệnh khác:
+
+```sh
+# Email cá nhân, nhập OTP thủ công
+python vmos_trial.py register --email ban@example.com
+
+# Mail tạm + OTP tự động, bỏ bước trial
+python vmos_trial.py auto --no-trial
+
+# Tạo lại đoạn hỗ trợ trial từ phiên đã lưu
+python vmos_trial.py trial --session sessions/session-TEN-FILE.json --copy
+
+# Đọc mã từ hộp thư đã lưu, ví dụ sau khi gửi lại OTP trên website
+python vmos_trial.py otp --mailbox sessions/mailbox-TEN-FILE.json
+
+# Kiểm tra trạng thái trial chung, chỉ đọc
+python vmos_trial.py status
+```
+
+Mail.tm có thể bị VMOS từ chối; tool không đổi tên miền để né chặn. VMOS quyết
+định quyền nhận trial, thời lượng và tình trạng máy. `status` chỉ là trạng thái
+chung. Bước nhận máy chỉ dùng ưu đãi miễn phí đang cấp cho tài khoản; không tạo
+đơn trả phí. Nếu yêu cầu nhận máy bị lỗi mạng, kiểm tra trên website trước khi
+thử lại vì server có thể đã nhận yêu cầu.
+
+Trong `sessions/`, tool lưu thông tin mở lại hộp thư (địa chỉ/mật khẩu), phiên
+VMOS (token) và bookmarklet chứa token. Mỗi file có tên mới và quyền `600`.
+Giữ riêng các file và nội dung clipboard này. Nên lưu trong thư mục riêng của
+Termux; bộ nhớ chia sẻ Android có thể không áp dụng quyền Unix như `600`.
+Mail.tm là mail tạm, không đảm bảo giữ hộp thư lâu dài; đừng dựa vào đó để giữ
+một tài khoản quan trọng.
+
+Luồng email/OTP và API được đối chiếu với frontend công khai VMOS phiên bản
+`3.12.031636` ngày 03/12/2026 và
+[hướng dẫn chính thức](https://www.vmoscloud.com/help/ways-to-sign-up-vmoscloud-account.html).
+API frontend có thể thay đổi. Đã kiểm tra trực tiếp lệnh `status` và danh sách
+tên miền Mail.tm. Các luồng đăng ký, đọc OTP và nhận máy có kiểm tra mô phỏng;
+chưa hoàn tất đăng ký/nhận máy thật vì cần người dùng giải CAPTCHA.
+
+## Kiểm tra
+
+Các kiểm tra Node mô phỏng API và CAPTCHA, cùng giao diện bằng jsdom; không tạo
+tài khoản hay nhận máy thật. Đã kiểm tra tiến trình, khôi phục sau tải lại, dừng
+giữa CAPTCHA, chống gửi trùng, lọc OTP và việc không ghi token lên giao diện.
+Chưa kiểm thử trực tiếp userscript trong Tampermonkey với CAPTCHA thật.
+
+```sh
+npm ci
+npm test
+```
+
+Kiểm tra bản Python cũ:
+
+```sh
+python -m unittest discover -s tests -v
+node --test tests/test_trial_browser.cjs
+```
+
+Tài liệu API dùng để đối chiếu:
+
+- [Tampermonkey GM_xmlhttpRequest](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_xmlhttpRequest)
+- [Tài liệu Mail.tm](https://docs.mail.tm/)
