@@ -5,6 +5,19 @@ VMOS. Có khung nhỏ theo dõi đăng ký, mail tạm và OTP tự động. CAP
 CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, Node hay Termux
 để chạy.
 
+## Mới trong v1.2.0
+
+- Sửa lỗi bảng bị che khi CAPTCHA xuất hiện: tool không còn hạ lớp hiển thị
+  xuống dưới lớp phủ. Trong lúc giải CAPTCHA, bảng chuyển thành thanh nhỏ ở
+  góc trên, có **Mở lại CAPTCHA** và **Dừng**; bảng đầy đủ trở lại khi kết thúc.
+  Trình duyệt có hỗ trợ Popover dùng lớp hiển thị trên cùng. Nếu trang thay
+  nội dung làm gỡ khung tool, khung được gắn lại mà không chạy đăng ký lần nữa.
+- **Tự vào tài khoản ngay sau khi đăng ký thành công**: lưu phiên VMOS đã nhận
+  từ server rồi tải trang tài khoản. Bạn không cần bấm **Mở tài khoản** lần đầu.
+  Nếu bật nhận trial, tool tiếp tục bước này sau khi tải lại trong chính tab
+  đang đăng ký. Dấu tiếp tục chỉ dùng một lần, hết hạn sau 5 phút và phải khớp
+  tài khoản; không tự lặp đăng ký hay gửi lại yêu cầu nhận máy chưa rõ kết quả.
+
 ## Mới trong v1.1.0
 
 - **Reset / TK mới** lưu thông tin tài khoản hiện tại vào lịch sử trên trình
@@ -38,9 +51,10 @@ CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, 
 3. Mở <https://cloud.vmoscloud.com/>. Khung **VMOS Trial** nhỏ ở góc phải dưới
    là giao diện của tool. Tick điều khoản, bấm **Bắt đầu**, rồi giải CAPTCHA
    Aliyun khi khung yêu cầu. Tool tự tạo Mail.tm, gửi OTP, đọc email và đăng ký.
-4. Nếu đủ điều kiện, tool tự mở CAPTCHA nhận máy. Giải CAPTCHA đó; tool gửi một
-   yêu cầu nhận máy miễn phí duy nhất rồi hiển thị kết quả. Bấm **Mở tài khoản**
-   để chuyển tab VMOS sang tài khoản vừa đăng ký.
+4. Khi VMOS xác nhận đăng ký thành công, tab tự chuyển vào tài khoản vừa tạo.
+   Nếu bật nhận trial và đủ điều kiện, tool tiếp tục mở CAPTCHA nhận máy sau
+   khi tải lại. Giải CAPTCHA đó để tool gửi yêu cầu nhận máy. Nút **Mở tài khoản**
+   vẫn có thể dùng khi cần mở lại tài khoản đã lưu.
 
 Khung giữ tiến trình trong `GM_setValue`, nên tải lại trang vẫn theo dõi được:
 email, bước hiện tại, nhật ký, phiên VMOS và trạng thái nhận máy. Có **Dừng**,
@@ -55,7 +69,8 @@ Các nút **Xuất TK này** / **Xuất tất cả** tạo file có mật khẩu
 VMOS, cần giữ riêng. **Reset / TK mới** lưu thông tin cũ trước khi làm mới;
 nếu lưu thất bại thì giữ nguyên tài khoản hiện tại.
 
-Nếu đóng CAPTCHA, dùng **Mở CAPTCHA** trong khung để mở lại. Nút **−** trên
+Nếu đóng CAPTCHA, dùng **Mở lại CAPTCHA** trên thanh nhỏ hoặc **Mở CAPTCHA**
+trong khung để mở lại. Nút **−** trên
 thanh tiêu đề thu gọn bảng; **+** mở lại. Bản này chạy một tiến trình tài khoản
 mỗi lần. Dữ liệu vẫn còn sau khi đóng hoặc tải lại trang, nhưng việc đọc OTP
 chỉ chạy khi tab đang mở và tiến trình hoạt động; bấm **Tiếp tục** để chạy lại.
@@ -68,7 +83,8 @@ báo trong nhật ký; dùng giao diện chính thức của VMOS nếu cần em
 Khung dùng Shadow DOM để tách kiểu chữ/màu với trang VMOS; dữ liệu API chỉ được
 đưa lên giao diện bằng `textContent`. Mật khẩu mail/token không xuất hiện trong
 nhật ký. **Mở tài khoản** là thao tác chủ động chuyển tài khoản đang mở trong
-tab, có hộp xác nhận. **Xóa hết** chỉ xóa dữ liệu của tool, không xóa tài khoản trên
+tab, có hộp xác nhận khi bấm nút; lần đăng ký mới tự chuyển ngay theo tính năng
+tự vào tài khoản. **Xóa hết** chỉ xóa dữ liệu của tool, không xóa tài khoản trên
 VMOS hay hộp thư ở Mail.tm. Đừng xóa dữ liệu trước khi xuất nếu cần giữ lại.
 
 ## Bản Python cũ trên Termux
@@ -153,7 +169,8 @@ chưa hoàn tất đăng ký/nhận máy thật vì cần người dùng giải 
 Các kiểm tra Node mô phỏng API và CAPTCHA, cùng giao diện bằng jsdom; không tạo
 tài khoản hay nhận máy thật. Đã kiểm tra tiến trình, khôi phục sau tải lại, dừng
 giữa CAPTCHA, chống gửi trùng, lọc OTP, reset lưu lịch sử, hiện/copy thông tin
-tài khoản và việc không ghi token vào nhật ký/giao diện.
+tài khoản, tự mở tài khoản, tiếp tục trial đúng tab, khôi phục khung khi trang
+thay nội dung và việc không ghi token vào nhật ký/giao diện.
 Chưa kiểm thử trực tiếp userscript trong Tampermonkey với CAPTCHA thật.
 
 ```sh

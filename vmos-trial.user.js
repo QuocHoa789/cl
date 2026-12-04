@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VMOS Trial — Mail & Progress
 // @namespace    local.vmos-trial
-// @version      1.1.0
+// @version      1.2.0
 // @description  Bảng nhỏ theo dõi đăng ký VMOS: Mail.tm, OTP tự động, nhận trial với CAPTCHA thủ công.
 // @match        https://cloud.vmoscloud.com/*
 // @match        https://www.vmoscloud.com/*
@@ -29,6 +29,7 @@
   const MAIL = "https://api.mail.tm";
   const API = "https://api.vmoscloud.com/vcpcloud";
   const KEY = "vmos-trial-state-v1";
+  const RESUME_KEY = "vmos-trial-tab-resume-v1";
   const VMOS_PATHS = new Set([
     "/api/user/checkEmail", "/api/sms/smsSend", "/api/user/login",
     "/api/user/getUserInfo", "/api/newUserGuide/getNewUserGuideConfig_V2",
@@ -53,6 +54,52 @@
     crypto.getRandomValues(bytes);
     return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
   };
+
+  function openBrowserAccount(session, {storage, tabStorage, navigate, resumeTrial = false, now = Date.now}) {
+    if (typeof session?.token !== "string" || !session.token || !session.userId) {
+      throw new ToolError("Chưa có phiên VMOS hợp lệ để tự đăng nhập.");
+    }
+    let previousToken, previousUser, previousResume, snapshot = false;
+    try {
+      previousToken = storage.getItem("token");
+      previousUser = storage.getItem("userId");
+      previousResume = tabStorage.getItem(RESUME_KEY);
+      snapshot = true;
+      if (resumeTrial) {
+        tabStorage.setItem(RESUME_KEY, JSON.stringify({userId: String(session.userId), createdAt: now()}));
+      } else {
+        tabStorage.removeItem(RESUME_KEY);
+      }
+      storage.setItem("token", session.token);
+      storage.setItem("userId", String(session.userId));
+      navigate(SITE + "/");
+    } catch {
+      if (snapshot) {
+        try {
+          for (const [store, key, value] of [[storage, "token", previousToken],
+            [storage, "userId", previousUser], [tabStorage, RESUME_KEY, previousResume]]) {
+            if (value === null) store.removeItem(key); else store.setItem(key, value);
+          }
+        } catch { /* The browser may have disabled all storage writes. */ }
+      }
+      throw new ToolError("Không tự mở được tài khoản. Phiên đã lưu trong tool; dùng nút Mở tài khoản để thử lại.");
+    }
+  }
+
+  function takeTrialResume(state, {storage, tabStorage, now = Date.now}) {
+    try {
+      const raw = tabStorage.getItem(RESUME_KEY);
+      if (!raw) return false;
+      // Consume once, before network access. Ordinary reloads never repeat a claim.
+      tabStorage.removeItem(RESUME_KEY);
+      const marker = JSON.parse(raw);
+      return !!(state.terms && state.autoTrial && state.session && state.claimState === "none" &&
+        String(marker.userId) === String(state.session.userId) &&
+        Number.isFinite(marker.createdAt) && now() >= marker.createdAt && now() - marker.createdAt < 300000 &&
+        storage.getItem("token") === state.session.token &&
+        storage.getItem("userId") === String(state.session.userId));
+    } catch { return false; }
+  }
   const textHTML = html => {
     if (typeof DOMParser === "undefined") return "";
     const doc = new DOMParser().parseFromString(html, "text/html");
@@ -138,9 +185,9 @@
   }
 
   class Engine {
-    constructor({request, load, save, clear, captcha, update = () => {},
+    constructor({request, load, save, clear, captcha, update = () => {}, activateSession = async () => false,
       now = Date.now, sleep = pause, random = freshSecret, parseHTML = textHTML}) {
-      Object.assign(this, {request, save, clear, captcha, update, now, sleep, random, parseHTML});
+      Object.assign(this, {request, save, clear, captcha, update, activateSession, now, sleep, random, parseHTML});
       const saved = load();
       this.state = saved?.version === 1 ? {...initial(), ...saved} : initial();
       this.state.logs = Array.isArray(this.state.logs) ? this.state.logs.slice(-40) : [];
@@ -404,6 +451,8 @@
           const code = await this.otp(signal);
           check(signal);
           await this.login(code, signal);
+          check(signal);
+          if (await this.activateSession(this.state.session, {resumeTrial: autoTrial, signal})) return;
         }
         if (autoTrial || trialOnly) await this.trial(signal);
       } catch (error) {
@@ -490,11 +539,11 @@
     });
   }
 
-  function install() {
+  function install({navigate = url => location.assign(url)} = {}) {
     if (window.top !== window.self || document.getElementById("vmos-trial-panel")) return;
     const host = document.createElement("div");
     host.id = "vmos-trial-panel";
-    host.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147480000;font:13px system-ui,sans-serif";
+    host.style.cssText = "position:fixed;inset:auto 12px 12px auto;margin:0;padding:0;border:0;background:transparent;overflow:visible;z-index:2147483647;font:13px system-ui,sans-serif";
     const shadow = host.attachShadow({mode: "closed"});
     // Static markup only. API strings, email and logs are inserted through textContent.
     shadow.innerHTML = `
@@ -520,9 +569,13 @@
         #account-select{font:inherit;width:100%;padding:5px;border:1px solid #cbd7e8;border-radius:5px;background:#fff;color:#17243b}
         .account-row{margin:7px 0;font-size:12px;overflow-wrap:anywhere}.account-row strong{display:block;font-size:11px;color:#536176;margin-bottom:2px}
         #account-email,#account-uid{user-select:all}#mail-password{width:100%;padding:6px;border:1px solid #cbd7e8;border-radius:5px;background:#fff;color:#17243b}
+        #captcha-strip{padding:7px 10px;background:#fff4dc;color:#5b420e;font-size:12px;border-top:1px solid #e6bc62}
+        #captcha-strip[hidden]{display:none}#captcha-strip .buttons{margin:5px 0 0}#captcha-strip button{padding:5px 8px}
+        #captcha-strip-status{display:block;max-height:34px;overflow:hidden;line-height:1.4}
       </style>
       <section class="box" aria-label="VMOS Trial">
-        <header><strong>VMOS Trial <small>v1.1</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <header><strong>VMOS Trial <small>v1.2</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <div id="captcha-strip" hidden><span id="captcha-strip-status" role="status">Đang chờ bạn giải CAPTCHA.</span><div class="buttons"><button id="captcha-reopen">Mở lại CAPTCHA</button><button id="captcha-stop">Dừng</button></div></div>
         <div class="body" id="body">
           <p class="muted">Mail + OTP tự động · CAPTCHA bạn tự giải.</p>
           <span id="email">Chưa tạo email</span>
@@ -555,8 +608,37 @@
     mount.id = "vmos-tm-captcha-" + freshSecret(6);
     document.body.append(mount);
     let reopen = null;
+    let captchaMode = false, foldedBeforeCaptcha = false;
     let selectedAccount = "current", revealPassword = false, lastCurrentEmail = "";
     const cloud = location.origin === SITE;
+    function keepVisible() {
+      if (!document.body) return;
+      if (!host.isConnected) document.body.append(host);
+      if (!mount.isConnected) document.body.append(mount);
+      let topLayer = false;
+      if (typeof host.showPopover === "function") {
+        try {
+          host.setAttribute("popover", "manual");
+          if (!host.matches(":popover-open")) host.showPopover();
+          topLayer = true;
+        } catch { host.removeAttribute("popover"); }
+      }
+      if (!topLayer && document.body.lastElementChild !== host) document.body.append(host);
+    }
+    let observedBody;
+    const visibilityObserver = new MutationObserver(() => {
+      if (observedBody !== document.body) watchBody();
+      keepVisible();
+    });
+    function watchBody() {
+      observedBody = document.body;
+      visibilityObserver.disconnect();
+      if (!document.documentElement) return;
+      visibilityObserver.observe(document.documentElement, {childList: true});
+      if (observedBody) visibilityObserver.observe(observedBody, {childList: true});
+    }
+    watchBody();
+    keepVisible();
     function viewedAccount(state) {
       return selectedAccount === "current" ? state :
         state.accounts?.find(account => "saved:" + account.email === selectedAccount);
@@ -606,16 +688,36 @@
       load: () => GM_getValue(KEY, null),
       save: state => GM_setValue(KEY, JSON.parse(JSON.stringify(state))),
       clear: () => GM_deleteValue(KEY),
+      activateSession: async (session, {resumeTrial, signal}) => {
+        check(signal);
+        engine.log("Đăng ký thành công. Đang tự vào tài khoản VMOS…", "registered");
+        openBrowserAccount(session, {storage: localStorage, tabStorage: sessionStorage, navigate, resumeTrial});
+        return true;
+      },
       captcha: createCaptcha(typeof unsafeWindow === "undefined" ? window : unsafeWindow, mount, fn => {
         reopen = fn;
         el("captcha").hidden = !fn;
-        // Keep Aliyun's modal above the helper, including narrow phone screens.
-        host.style.zIndex = fn ? "1000" : "2147480000";
+        if (fn && !captchaMode) {
+          foldedBeforeCaptcha = el("body").hidden;
+          el("body").hidden = true;
+        } else if (!fn && captchaMode) {
+          el("body").hidden = foldedBeforeCaptcha;
+        }
+        captchaMode = !!fn;
+        el("captcha-strip").hidden = !captchaMode;
+        host.style.inset = captchaMode ? "12px 12px auto auto" : "auto 12px 12px auto";
+        el("fold").textContent = el("body").hidden ? "+" : "−";
+        el("fold").setAttribute("aria-expanded", String(!el("body").hidden));
+        // Use a small control strip above the CAPTCHA mask, leaving the puzzle
+        // area clear. Never lower the helper underneath a full-screen overlay.
+        keepVisible();
       }),
       update(state, busy) {
         el("email").textContent = state.email || "Chưa tạo email";
         const last = state.logs.at(-1)?.message;
         el("status").textContent = last || (cloud ? "Sẵn sàng. Bấm Bắt đầu để tạo mail." : "Mở VMOS Cloud để bắt đầu.");
+        el("captcha-strip-status").textContent = last || "Đang chờ bạn giải CAPTCHA.";
+        el("captcha-stop").disabled = !busy;
         el("logs").textContent = state.logs.map(log =>
           new Date(log.time).toLocaleTimeString() + "  " + log.message).join("\n");
         el("logs").scrollTop = el("logs").scrollHeight;
@@ -647,7 +749,7 @@
       el("status").textContent = error instanceof ToolError ? error.message : "Không thể thực hiện thao tác.";
     };
     const run = async options => {
-      if (!cloud) { location.assign(SITE + "/"); return; }
+      if (!cloud) { navigate(SITE + "/"); return; }
       try {
         if (!navigator.locks?.request) throw new ToolError("Trình duyệt chưa hỗ trợ khóa tác vụ; dùng Chrome/Firefox phiên bản mới.");
         await navigator.locks.request("vmos-trial-userscript", {ifAvailable: true}, async lock => {
@@ -664,6 +766,8 @@
     el("resend").onclick = () => run({resend: true});
     el("trial").onclick = () => run({trialOnly: true});
     el("captcha").onclick = () => reopen?.();
+    el("captcha-reopen").onclick = () => reopen?.();
+    el("captcha-stop").onclick = () => engine.stop();
     el("fold").onclick = () => {
       el("body").hidden = !el("body").hidden;
       el("fold").textContent = el("body").hidden ? "+" : "−";
@@ -700,10 +804,8 @@
       if (!session || engine.controller) return;
       if (!confirm("Mở tài khoản " + engine.state.email + " trong tab này? Tài khoản VMOS đang mở sẽ được chuyển sang tài khoản này.")) return;
       try {
-        localStorage.setItem("token", session.token);
-        localStorage.setItem("userId", String(session.userId));
-        location.assign(SITE + "/");
-      } catch { report(new ToolError("Không lưu được phiên vào trang VMOS.")); }
+        openBrowserAccount(session, {storage: localStorage, tabStorage: sessionStorage, navigate});
+      } catch (error) { report(error); }
     };
     function downloadAccount(data) {
       const blob = new Blob([JSON.stringify(data, null, 2)], {type: "application/json"});
@@ -754,10 +856,17 @@
         });
       } catch (error) { report(error); }
     };
+    if (cloud && takeTrialResume(engine.state, {storage: localStorage, tabStorage: sessionStorage})) {
+      engine.log("Đã vào tài khoản mới. Tiếp tục kiểm tra ưu đãi trial…", "registered");
+      // This marker is private to the originating tab and consumed once. A
+      // normal reload, mismatched account or pending claim cannot auto-resume.
+      void run({trialOnly: true});
+    }
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = {Engine, ToolError, extractOTP, transport, createCaptcha, initial, install, KEY};
+    module.exports = {Engine, ToolError, extractOTP, transport, createCaptcha, initial, install, KEY,
+      RESUME_KEY, openBrowserAccount, takeTrialResume};
   } else {
     install();
   }

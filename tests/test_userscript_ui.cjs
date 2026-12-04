@@ -6,6 +6,7 @@ const {JSDOM} = require("jsdom");
 
 const source = fs.readFileSync(path.join(__dirname, "../vmos-trial.user.js"), "utf8");
 const STATE = "vmos-trial-state-v1";
+const RESUME = "vmos-trial-tab-resume-v1";
 const waitFor = async predicate => {
   for (let i = 0; i < 80; i++) {
     if (predicate()) return;
@@ -14,12 +15,18 @@ const waitFor = async predicate => {
   throw new Error("UI condition was not met");
 };
 
-function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com/", locks} = {}) {
+function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com/", locks,
+  tabResume, browserSession} = {}) {
   const dom = new JSDOM("<!doctype html><html><head></head><body><p>VMOS existing page</p></body></html>", {
     url: origin, runScripts: "outside-only", pretendToBeVisual: true
   });
   const {window} = dom;
-  const requests = [], clipboard = [], storage = new Map(saved ? [[STATE, structuredClone(saved)]] : []);
+  const requests = [], clipboard = [], navigations = [], storage = new Map(saved ? [[STATE, structuredClone(saved)]] : []);
+  if (tabResume) window.sessionStorage.setItem(RESUME, typeof tabResume === "string" ? tabResume : JSON.stringify(tabResume));
+  if (browserSession) {
+    window.localStorage.setItem("token", browserSession.token);
+    window.localStorage.setItem("userId", String(browserSession.userId));
+  }
   const roots = new Map();
   const original = window.Element.prototype.attachShadow;
   window.Element.prototype.attachShadow = function(options) {
@@ -73,25 +80,30 @@ function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com
     window.queueMicrotask(() => options.onload({status: 200, finalUrl: url.href, responseText: JSON.stringify(result)}));
     return handle;
   };
+  window.module = {exports: {}};
   window.eval(source);
+  window.module.exports.install({navigate: url => navigations.push(url)});
   const root = roots.get(window.document.getElementById("vmos-trial-panel"));
   const el = id => root.getElementById(id);
-  return {dom, window, root, el, requests, storage, captchaInstances, clipboard};
+  return {dom, window, root, el, requests, storage, captchaInstances, clipboard, navigations};
 }
 
-test("installed panel performs registration and free claim then restores on reload", async () => {
+test("new registration opens its account then resumes free trial once in the same tab", async () => {
   const app = setup();
   try {
     assert.equal(app.requests.length, 0, "installation does not contact providers");
     assert.equal(app.el("terms").checked, false);
     app.el("terms").checked = true;
     app.el("start").click();
-    await waitFor(() => app.storage.get(STATE)?.claimState === "done" && app.el("stop").disabled);
+    await waitFor(() => app.navigations.length === 1 && app.el("stop").disabled);
     const state = app.storage.get(STATE);
     assert.equal(state.session.userId, 7);
-    assert.equal(app.captchaInstances.length, 2);
+    assert.equal(app.captchaInstances.length, 1);
     assert.equal(app.requests.filter(item => item.url.endsWith("/accounts")).length, 1);
-    assert.equal(app.requests.filter(item => item.url.endsWith("getUserReceiveEquipment")).length, 1);
+    assert.equal(app.requests.filter(item => item.url.endsWith("getUserReceiveEquipment")).length, 0);
+    assert.deepEqual(app.navigations, ["https://cloud.vmoscloud.com/"]);
+    assert.equal(app.window.localStorage.getItem("token"), state.session.token);
+    assert.equal(app.window.localStorage.getItem("userId"), "7");
     assert.equal(app.el("open").disabled, false);
     assert.doesNotMatch(app.root.textContent, /private-session|mail-secret|human-proof|012345/);
     assert.equal(app.window.document.querySelector("body > p").textContent, "VMOS existing page");
@@ -99,7 +111,17 @@ test("installed panel performs registration and free claim then restores on relo
     assert.equal(app.el("body").hidden, true);
     app.el("fold").click();
     assert.equal(app.el("body").hidden, false);
-    const restored = setup({saved: state});
+    const resumed = setup({saved: state, tabResume: app.window.sessionStorage.getItem(RESUME), browserSession: state.session});
+    let completed;
+    try {
+      await waitFor(() => resumed.storage.get(STATE)?.claimState === "done" && resumed.el("stop").disabled);
+      completed = resumed.storage.get(STATE);
+      assert.equal(resumed.requests.filter(item => item.url.endsWith("getUserReceiveEquipment")).length, 1);
+      assert.equal(resumed.requests.filter(item => /\/accounts$|\/login$|smsSend/.test(item.url)).length, 0);
+      assert.equal(resumed.window.sessionStorage.getItem(RESUME), null);
+      assert.equal(resumed.navigations.length, 0);
+    } finally { resumed.dom.window.close(); }
+    const restored = setup({saved: completed});
     try {
       assert.equal(restored.requests.length, 0, "reload never starts registration automatically");
       assert.equal(restored.el("email").textContent, state.email);
@@ -117,15 +139,58 @@ test("stopping during manual CAPTCHA issues no OTP/login/claim request", async (
     app.el("start").click();
     await waitFor(() => app.captchaInstances.length === 1);
     assert.equal(app.el("captcha").hidden, false);
-    assert.equal(app.window.document.getElementById("vmos-trial-panel").style.zIndex, "1000");
-    app.el("stop").click();
+    assert.equal(app.window.document.getElementById("vmos-trial-panel").style.zIndex, "2147483647");
+    assert.equal(app.el("captcha-strip").hidden, false);
+    assert.equal(app.el("body").hidden, true);
+    app.el("captcha-stop").click();
     await waitFor(() => app.el("stop").disabled);
     await app.captchaInstances[0].captchaVerifyCallback("late-proof");
     assert.equal(app.requests.filter(item => /smsSend|\/login$|getUserReceiveEquipment/.test(item.url)).length, 0);
     assert.equal(app.el("captcha").hidden, true);
-    assert.equal(app.window.document.getElementById("vmos-trial-panel").style.zIndex, "2147480000");
+    assert.equal(app.window.document.getElementById("vmos-trial-panel").style.zIndex, "2147483647");
+    assert.equal(app.el("captcha-strip").hidden, true);
+    assert.equal(app.el("body").hidden, false);
     assert.match(app.el("status").textContent, /Đã dừng/);
   } finally { app.dom.window.close(); }
+});
+
+test("CAPTCHA controls remain above an inserted mask and survive page-body replacement", async () => {
+  const app = setup({captchaAuto: false});
+  try {
+    app.el("terms").checked = true;
+    app.el("start").click();
+    await waitFor(() => app.captchaInstances.length === 1);
+    const host = app.window.document.getElementById("vmos-trial-panel");
+    const mask = app.window.document.createElement("div");
+    mask.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#0008";
+    app.window.document.body.append(mask);
+    await waitFor(() => app.window.document.body.lastElementChild === host);
+    assert.equal(host.style.top, "12px");
+    assert.equal(app.el("captcha-strip").hidden, false);
+    const count = app.requests.length;
+    app.window.document.body.replaceChildren(mask);
+    await waitFor(() => host.isConnected && app.window.document.body.lastElementChild === host);
+    assert.equal(app.el("captcha-strip").hidden, false);
+    assert.equal(app.requests.length, count, "restoring the panel does not restart registration");
+    app.el("captcha-stop").click();
+    await waitFor(() => app.el("stop").disabled);
+    assert.equal(app.el("body").hidden, false);
+    assert.equal(host.style.bottom, "12px");
+  } finally { app.dom.window.close(); }
+});
+
+test("ordinary reload, stale resume and mismatched browser account never auto-claim", () => {
+  for (const kind of ["ordinary", "stale", "mismatch"]) {
+    const state = {...registeredState(), autoTrial: true};
+    const app = setup({saved: state,
+      browserSession: kind === "mismatch" ? {token: "other-account", userId: 9} : state.session,
+      tabResume: kind === "ordinary" ? null : {userId: "7", createdAt: Date.now() - (kind === "stale" ? 600000 : 0)}});
+    try {
+      assert.equal(app.requests.length, 0);
+      assert.equal(app.navigations.length, 0);
+      assert.equal(app.window.sessionStorage.getItem(RESUME), null);
+    } finally { app.dom.window.close(); }
+  }
 });
 
 test("terms and cross-tab lock prevent requests", async () => {

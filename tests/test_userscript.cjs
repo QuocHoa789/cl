@@ -1,6 +1,6 @@
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
-const {Engine, ToolError, extractOTP, initial} = require("../vmos-trial.user.js");
+const {Engine, ToolError, extractOTP, initial, openBrowserAccount, takeTrialResume, RESUME_KEY} = require("../vmos-trial.user.js");
 
 const delay = () => Promise.resolve();
 
@@ -211,4 +211,62 @@ test("reset is blocked while running and preserves account when saving fails", (
   assert.equal(engine.state.email, "first@example.test");
   assert.equal(engine.state.mailbox.password, "keep-me");
   assert.equal(engine.state.accounts.length, 0);
+});
+
+function memoryStore(values = {}) {
+  const entries = new Map(Object.entries(values));
+  return {getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value), removeItem: key => entries.delete(key)};
+}
+
+test("auto-login saves native VMOS session and resumes only the matching tab once", () => {
+  const session = {userId: 7, token: "private"};
+  const storage = memoryStore(), tabStorage = memoryStore();
+  const navigations = [];
+  openBrowserAccount(session, {storage, tabStorage, resumeTrial: true, now: () => 10000,
+    navigate: url => navigations.push(url)});
+  assert.equal(storage.getItem("token"), "private");
+  assert.equal(storage.getItem("userId"), "7");
+  assert.equal(JSON.parse(tabStorage.getItem(RESUME_KEY)).userId, "7");
+  assert.deepEqual(navigations, ["https://cloud.vmoscloud.com/"]);
+  const state = {...initial(), terms: true, autoTrial: true, session};
+  assert.equal(takeTrialResume(state, {storage, tabStorage, now: () => 11000}), true);
+  assert.equal(takeTrialResume(state, {storage, tabStorage, now: () => 11000}), false);
+});
+
+test("navigation failure restores the previous native account and resume marker", () => {
+  const storage = memoryStore({token: "previous", userId: "8"});
+  const tabStorage = memoryStore({[RESUME_KEY]: "previous-marker"});
+  assert.throws(() => openBrowserAccount({userId: 7, token: "new"}, {
+    storage, tabStorage, resumeTrial: true, navigate: () => {throw new Error("navigation blocked");}
+  }), /Không tự mở/);
+  assert.equal(storage.getItem("token"), "previous");
+  assert.equal(storage.getItem("userId"), "8");
+  assert.equal(tabStorage.getItem(RESUME_KEY), "previous-marker");
+});
+
+test("partial storage failure retains the previous account instead of mixing identities", () => {
+  const backing = memoryStore({token: "previous", userId: "8"});
+  const tabStorage = memoryStore();
+  const storage = {...backing, setItem(key, value) {
+    if (key === "userId" && value === "7") throw new Error("quota");
+    backing.setItem(key, value);
+  }};
+  let navigated = false;
+  assert.throws(() => openBrowserAccount({userId: 7, token: "new"}, {
+    storage, tabStorage, resumeTrial: true, navigate: () => {navigated = true;}
+  }), /Không tự mở/);
+  assert.equal(storage.getItem("token"), "previous");
+  assert.equal(storage.getItem("userId"), "8");
+  assert.equal(tabStorage.getItem(RESUME_KEY), null);
+  assert.equal(navigated, false);
+});
+
+test("a pending free-trial claim is never resumed automatically after login", () => {
+  const storage = memoryStore({token: "private", userId: "7"});
+  const tabStorage = memoryStore({[RESUME_KEY]: JSON.stringify({userId: "7", createdAt: 10000})});
+  const state = {...initial(), session: {userId: 7, token: "private"}, terms: true,
+    autoTrial: true, claimState: "pending"};
+  assert.equal(takeTrialResume(state, {storage, tabStorage, now: () => 11000}), false);
+  assert.equal(tabStorage.getItem(RESUME_KEY), null);
 });
