@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VMOS Trial — Mail & Progress
 // @namespace    local.vmos-trial
-// @version      1.0.0
+// @version      1.1.0
 // @description  Bảng nhỏ theo dõi đăng ký VMOS: Mail.tm, OTP tự động, nhận trial với CAPTCHA thủ công.
 // @match        https://cloud.vmoscloud.com/*
 // @match        https://www.vmoscloud.com/*
@@ -16,6 +16,8 @@
 // @connect      api.mail.tm
 // @connect      api.vmoscloud.com
 // @homepageURL  https://www.vmoscloud.com/
+// @downloadURL  https://raw.githubusercontent.com/QuocHoa789/cl/main/vmos-trial.user.js
+// @updateURL    https://raw.githubusercontent.com/QuocHoa789/cl/main/vmos-trial.user.js
 // @license      MIT
 // ==/UserScript==
 
@@ -44,7 +46,7 @@
   });
   const initial = () => ({
     version: 1, phase: "idle", email: "", mailbox: null, session: null,
-    requestedAt: 0, claimState: "none", terms: false, autoTrial: true, logs: []
+    requestedAt: 0, claimState: "none", terms: false, autoTrial: true, logs: [], accounts: []
   });
   const freshSecret = length => {
     const bytes = new Uint8Array(length);
@@ -142,6 +144,7 @@
       const saved = load();
       this.state = saved?.version === 1 ? {...initial(), ...saved} : initial();
       this.state.logs = Array.isArray(this.state.logs) ? this.state.logs.slice(-40) : [];
+      this.state.accounts = Array.isArray(this.state.accounts) ? this.state.accounts : [];
       this.controller = null;
     }
 
@@ -162,6 +165,28 @@
       if (this.controller) throw new ToolError("Bấm Dừng trước khi xóa dữ liệu.");
       this.clear();
       this.state = initial();
+      this.emit();
+    }
+    newAccount() {
+      if (this.controller) throw new ToolError("Bấm Dừng trước khi reset tài khoản.");
+      const accounts = [...(this.state.accounts || [])];
+      if (this.state.mailbox || this.state.session) {
+        const account = JSON.parse(JSON.stringify({
+          email: this.state.email, mailbox: this.state.mailbox, session: this.state.session,
+          claimState: this.state.claimState, phase: this.state.phase,
+          loginPending: !!this.state.loginPending, requestedAt: this.state.requestedAt,
+          savedAt: this.now()
+        }));
+        const previous = accounts.findIndex(item => item.email === account.email);
+        if (previous < 0) accounts.push(account); else accounts[previous] = account;
+      }
+      const next = {...initial(), accounts, terms: this.state.terms, autoTrial: this.state.autoTrial};
+      next.logs.push({time: this.now(), message: "Đã reset. Tài khoản cũ được lưu trong lịch sử; bấm Bắt đầu để đăng ký tài khoản mới."});
+      // Write the archive and new checkpoint together. On quota/write failure,
+      // retain the current account instead of clearing its credentials first.
+      try { this.save(next); }
+      catch { throw new ToolError("Không lưu được tài khoản cũ; chưa reset. Hãy xuất dữ liệu trước."); }
+      this.state = next;
       this.emit();
     }
 
@@ -490,9 +515,14 @@
         .buttons{display:flex;gap:6px;flex-wrap:wrap;margin:9px 0}button{border:1px solid #cbd7e8;background:white;color:#163d70;border-radius:7px;padding:7px 9px}
         button.primary{background:#1b63c8;color:white;border-color:#1b63c8}button:disabled{opacity:.45;cursor:default}button:focus-visible,a:focus-visible{outline:2px solid #e89d20;outline-offset:2px}
         #captcha{background:#fff4dc;border-color:#e6bc62}footer{display:flex;justify-content:space-between;gap:8px;margin-top:9px;font-size:11px}details{margin-top:6px}summary{cursor:pointer}
+        #credentials{border:1px solid #dbe4f0;border-radius:8px;padding:8px;margin:9px 0;background:#f8fbff}
+        #credentials[hidden]{display:none}#credentials summary{font-weight:600;margin-bottom:7px}
+        #account-select{font:inherit;width:100%;padding:5px;border:1px solid #cbd7e8;border-radius:5px;background:#fff;color:#17243b}
+        .account-row{margin:7px 0;font-size:12px;overflow-wrap:anywhere}.account-row strong{display:block;font-size:11px;color:#536176;margin-bottom:2px}
+        #account-email,#account-uid{user-select:all}#mail-password{width:100%;padding:6px;border:1px solid #cbd7e8;border-radius:5px;background:#fff;color:#17243b}
       </style>
       <section class="box" aria-label="VMOS Trial">
-        <header><strong>VMOS Trial <small>v1.0</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <header><strong>VMOS Trial <small>v1.1</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
         <div class="body" id="body">
           <p class="muted">Mail + OTP tự động · CAPTCHA bạn tự giải.</p>
           <span id="email">Chưa tạo email</span>
@@ -502,8 +532,19 @@
           <label><input id="autoTrial" type="checkbox" checked><span>Nhận trial nếu tài khoản đủ điều kiện</span></label>
           <div class="buttons"><button class="primary" id="start">Bắt đầu</button><button id="stop" disabled>Dừng</button><button id="captcha" hidden>Mở CAPTCHA</button></div>
           <div class="buttons"><button id="resend" disabled>Gửi lại OTP</button><button id="trial" disabled>Nhận trial</button><button id="open" disabled>Mở tài khoản</button></div>
+          <div class="buttons"><button id="new-account" disabled>Reset / TK mới</button></div>
+          <details id="credentials" hidden open>
+            <summary>Thông tin tài khoản</summary>
+            <select id="account-select" aria-label="Chọn tài khoản đã lưu"></select>
+            <div class="account-row"><strong>Email đăng nhập VMOS</strong><span id="account-email"></span></div>
+            <div class="account-row"><strong>UID VMOS</strong><span id="account-uid"></span></div>
+            <div class="account-row"><strong>Mật khẩu VMOS</strong><span id="vmos-password"></span></div>
+            <div class="account-row"><strong>Mật khẩu hộp thư Mail.tm</strong><input id="mail-password" type="password" readonly autocomplete="off" aria-label="Mật khẩu hộp thư Mail.tm"></div>
+            <div class="buttons"><button id="reveal-password" aria-pressed="false">Hiện MK mail</button><button id="copy-account">Copy thông tin TK</button><button id="export-account">Xuất TK này</button></div>
+            <p class="muted">Mật khẩu mail dùng cho hộp thư tạm, không phải mật khẩu VMOS. Không chia sẻ thông tin này.</p>
+          </details>
           <details open><summary>Nhật ký tiến trình</summary><div id="logs" role="log" aria-live="off"></div></details>
-          <footer><a href="https://mail.tm/" target="_blank" rel="noopener noreferrer">Mail bởi Mail.tm</a><span><button id="copy" disabled>Copy mail</button> <button id="export" disabled>Xuất</button> <button id="clear">Xóa</button></span></footer>
+          <footer><a href="https://mail.tm/" target="_blank" rel="noopener noreferrer">Mail bởi Mail.tm</a><span><button id="copy" disabled>Copy mail</button> <button id="export" disabled>Xuất tất cả</button> <button id="clear">Xóa hết</button></span></footer>
           <p class="muted" style="margin:8px 0 0">Mail tạm có thể bị VMOS từ chối. Tài khoản, hộp thư và tiến trình chỉ lưu trong Tampermonkey trên trình duyệt này.</p>
         </div>
       </section>`;
@@ -514,7 +555,52 @@
     mount.id = "vmos-tm-captcha-" + freshSecret(6);
     document.body.append(mount);
     let reopen = null;
+    let selectedAccount = "current", revealPassword = false, lastCurrentEmail = "";
     const cloud = location.origin === SITE;
+    function viewedAccount(state) {
+      return selectedAccount === "current" ? state :
+        state.accounts?.find(account => "saved:" + account.email === selectedAccount);
+    }
+    function renderAccount(state) {
+      const accounts = state.accounts || [];
+      const currentEmail = state.session ? state.email : "";
+      if (currentEmail && currentEmail !== lastCurrentEmail) {
+        selectedAccount = "current";
+        revealPassword = false;
+      }
+      lastCurrentEmail = currentEmail;
+      el("credentials").hidden = !state.session && accounts.length === 0;
+      const select = el("account-select");
+      select.replaceChildren();
+      if (state.session) {
+        const current = document.createElement("option");
+        current.value = "current";
+        current.textContent = "Hiện tại: " + state.email;
+        select.append(current);
+      }
+      for (const account of accounts) {
+        const option = document.createElement("option");
+        option.value = "saved:" + account.email;
+        option.textContent = "Đã lưu: " + account.email;
+        select.append(option);
+      }
+      if (![...select.options].some(option => option.value === selectedAccount)) {
+        selectedAccount = select.options[select.options.length - 1]?.value || "current";
+        revealPassword = false;
+      }
+      select.value = selectedAccount;
+      const account = viewedAccount(state);
+      el("account-email").textContent = account?.email || "";
+      el("account-uid").textContent = account?.session?.userId ? String(account.session.userId) : "Chưa xác nhận đăng ký";
+      el("vmos-password").textContent = account?.session ? "Chưa đặt — đăng nhập bằng OTP email." : "Chưa có phiên VMOS được xác nhận.";
+      el("mail-password").value = account?.mailbox?.password || "";
+      el("mail-password").type = revealPassword ? "text" : "password";
+      el("reveal-password").textContent = revealPassword ? "Ẩn MK mail" : "Hiện MK mail";
+      el("reveal-password").setAttribute("aria-pressed", String(revealPassword));
+      el("reveal-password").disabled = !account?.mailbox?.password;
+      el("copy-account").disabled = !account?.email;
+      el("export-account").disabled = !account?.email;
+    }
     const engine = new Engine({
       request: transport,
       load: () => GM_getValue(KEY, null),
@@ -539,11 +625,13 @@
         el("resend").disabled = busy || !cloud || !state.mailbox || !!state.session || !!state.loginPending;
         el("trial").disabled = busy || !cloud || !state.session || state.claimState !== "none";
         el("open").disabled = busy || !cloud || !state.session;
+        el("new-account").disabled = busy || !cloud || (!state.mailbox && !state.session);
         el("copy").disabled = !state.email;
-        el("export").disabled = busy || !state.mailbox;
+        el("export").disabled = busy || (!state.mailbox && !state.accounts?.length);
         el("clear").disabled = busy || !cloud;
         el("terms").disabled = busy || state.terms;
         el("autoTrial").disabled = busy;
+        renderAccount(state);
         const phaseIndex = {idle: -1, mail: 0, captcha: 1, sending: 1, otp: 2,
           login: 3, registered: 3, trial: 4, "trial-captcha": 4, claim: 4, done: 5}[state.phase] ?? -1;
         shadow.querySelectorAll("li").forEach((item, index) => {
@@ -585,6 +673,28 @@
       try { GM_setClipboard(engine.state.email, "text"); }
       catch { report(new ToolError("Không chép được mail; chọn và sao chép địa chỉ trong khung.")); }
     };
+    el("account-select").onchange = () => {
+      selectedAccount = el("account-select").value;
+      revealPassword = false;
+      renderAccount(engine.state);
+    };
+    el("reveal-password").onclick = () => {
+      revealPassword = !revealPassword;
+      renderAccount(engine.state);
+    };
+    el("copy-account").onclick = () => {
+      const account = viewedAccount(engine.state);
+      if (!account?.email) return;
+      const text = ["VMOS email: " + account.email,
+        "VMOS UID: " + (account.session?.userId || "Chưa xác nhận"),
+        "VMOS password: Chưa đặt; đăng nhập bằng OTP email.",
+        "Mail.tm email: " + (account.mailbox?.address || account.email),
+        "Mail.tm password: " + (account.mailbox?.password || "Không có")].join("\n");
+      try {
+        GM_setClipboard(text, "text");
+        el("status").textContent = "Đã copy thông tin TK và mật khẩu mail. Giữ riêng nội dung clipboard.";
+      } catch { report(new ToolError("Không copy được thông tin TK; dùng Xuất TK này.")); }
+    };
     el("open").onclick = () => {
       const session = engine.state.session;
       if (!session || engine.controller) return;
@@ -595,10 +705,8 @@
         location.assign(SITE + "/");
       } catch { report(new ToolError("Không lưu được phiên vào trang VMOS.")); }
     };
-    el("export").onclick = () => {
-      const state = engine.state;
-      const blob = new Blob([JSON.stringify({email: state.email, mailbox: state.mailbox,
-        session: state.session, claimState: state.claimState}, null, 2)], {type: "application/json"});
+    function downloadAccount(data) {
+      const blob = new Blob([JSON.stringify(data, null, 2)], {type: "application/json"});
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -606,12 +714,40 @@
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       el("status").textContent = "Đã xuất file có mật khẩu mail và token. Giữ riêng file này.";
+    }
+    el("export").onclick = () => {
+      const state = engine.state;
+      downloadAccount({email: state.email, mailbox: state.mailbox,
+        session: state.session, claimState: state.claimState, accounts: state.accounts || []});
+    };
+    el("export-account").onclick = () => {
+      const account = viewedAccount(engine.state);
+      if (account?.email) downloadAccount({email: account.email, mailbox: account.mailbox,
+        session: account.session, claimState: account.claimState});
+    };
+    el("new-account").onclick = async () => {
+      if (!cloud || engine.controller) return;
+      try {
+        await navigator.locks.request("vmos-trial-userscript", {ifAvailable: true}, lock => {
+          if (!lock) throw new ToolError("Tab khác đang chạy tool; chưa reset.");
+          const saved = GM_getValue(KEY, null);
+          if (saved?.version === 1) engine.state = {...initial(), ...saved};
+          if (!confirm("Lưu tài khoản hiện tại vào lịch sử trên trình duyệt rồi reset để đăng ký TK mới? Tài khoản cũ trên VMOS vẫn giữ nguyên. Nếu lần gửi trước chưa rõ kết quả, kiểm tra trên VMOS trước khi tiếp tục.")) return;
+          selectedAccount = "current";
+          revealPassword = false;
+          engine.newAccount();
+          el("terms").checked = engine.state.terms;
+          el("autoTrial").checked = engine.state.autoTrial;
+        });
+      } catch (error) { report(error); }
     };
     el("clear").onclick = async () => {
-      if (!confirm("Xóa dữ liệu tool trên trình duyệt này? Hãy xuất tài khoản trước nếu cần giữ lại.")) return;
+      if (!confirm("Xóa toàn bộ dữ liệu tool và lịch sử tài khoản trên trình duyệt này? Hãy Xuất tất cả trước nếu cần giữ lại.")) return;
       try {
         await navigator.locks.request("vmos-trial-userscript", {ifAvailable: true}, lock => {
           if (!lock) throw new ToolError("Tab khác đang chạy tool; chưa xóa dữ liệu.");
+          selectedAccount = "current";
+          revealPassword = false;
           engine.reset();
           el("terms").checked = false;
           el("autoTrial").checked = true;

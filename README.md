@@ -5,12 +5,30 @@ VMOS. Có khung nhỏ theo dõi đăng ký, mail tạm và OTP tự động. CAP
 CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, Node hay Termux
 để chạy.
 
+## Mới trong v1.1.0
+
+- **Reset / TK mới** lưu thông tin tài khoản hiện tại vào lịch sử trên trình
+  duyệt, xóa tiến trình hiện tại và đưa nút chính về **Bắt đầu**. Bạn bấm
+  **Bắt đầu** khi muốn tạo một hộp thư và đăng ký tài khoản mới; không tự lặp
+  đăng ký. Reset không xóa tài khoản trên VMOS và không thay đổi điều kiện trial.
+- Sau khi VMOS xác nhận đăng ký, mục **Thông tin tài khoản** hiện email đăng
+  nhập, UID và thông tin mật khẩu. Luồng hiện tại đăng nhập bằng OTP, nên
+  **mật khẩu VMOS ghi “Chưa đặt”**. Mật khẩu hộp thư **Mail.tm** có nhãn riêng,
+  mặc định được che; dùng **Hiện MK mail** để xem, **Copy thông tin TK** để
+  sao chép email/UID/mật khẩu mail. Nội dung copy này không chứa token phiên.
+- Chọn tài khoản cũ trong danh sách **Đã lưu** để xem thông tin sau khi reset.
+  Dùng **Xuất TK này** để giữ riêng tài khoản đang xem, **Xuất tất cả** để
+  xuất cả lịch sử. **Xóa hết** xóa dữ liệu và lịch sử trên trình duyệt này.
+  Lịch sử không được gửi lên GitHub hoặc máy chủ khác.
+
 ## Dùng trực tiếp trên web bằng Tampermonkey
 
 1. Cài [Tampermonkey](https://www.tampermonkey.net/) trong trình duyệt có hỗ trợ
    tiện ích này. Trên điện thoại cần trình duyệt hỗ trợ userscript/Tampermonkey;
    không phải mọi trình duyệt Android đều cài được extension.
-2. Mở file [vmos-trial.user.js](./vmos-trial.user.js), copy toàn bộ nội dung,
+2. Mở [link cài/cập nhật userscript](https://raw.githubusercontent.com/QuocHoa789/cl/main/vmos-trial.user.js)
+   và chọn cài trong Tampermonkey nếu trình duyệt nhận diện. Hoặc mở file
+   [vmos-trial.user.js](./vmos-trial.user.js), copy toàn bộ nội dung,
    tạo userscript mới trong Tampermonkey rồi dán và lưu. Metadata của script chỉ
    cho phép chạy trên `cloud.vmoscloud.com` và `www.vmoscloud.com`; Tampermonkey
    có thể hỏi quyền kết nối Mail.tm/VMOS. Chỉ chấp nhận hai máy chủ API này.
@@ -26,13 +44,16 @@ CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, 
 
 Khung giữ tiến trình trong `GM_setValue`, nên tải lại trang vẫn theo dõi được:
 email, bước hiện tại, nhật ký, phiên VMOS và trạng thái nhận máy. Có **Dừng**,
-**Tiếp tục**, **Gửi lại OTP**, **Nhận trial**, **Xuất** và **Xóa**. Chỉ một tab
+**Tiếp tục**, **Gửi lại OTP**, **Nhận trial**, **Reset / TK mới**, **Xuất tất cả**
+và **Xóa hết**. Chỉ một tab
 được chạy cùng lúc trên VMOS Cloud. Trang chủ `www.vmoscloud.com` chỉ hiện bảng
 để mở VMOS Cloud; đăng ký chạy trên `cloud.vmoscloud.com`. Tool dùng Web Locks
 để tránh chạy hai tab; nếu trình duyệt thiếu Web Locks, tool báo lỗi.
 Nếu mạng lỗi sau khi gửi OTP đăng nhập hoặc yêu cầu nhận máy, tool sẽ không tự
 gửi lại để tránh tạo yêu cầu trùng; hãy kiểm tra tài khoản trước.
-Nút **Xuất** tạo file có mật khẩu hộp thư và token VMOS, cần giữ riêng.
+Các nút **Xuất TK này** / **Xuất tất cả** tạo file có mật khẩu hộp thư và token
+VMOS, cần giữ riêng. **Reset / TK mới** lưu thông tin cũ trước khi làm mới;
+nếu lưu thất bại thì giữ nguyên tài khoản hiện tại.
 
 Nếu đóng CAPTCHA, dùng **Mở CAPTCHA** trong khung để mở lại. Nút **−** trên
 thanh tiêu đề thu gọn bảng; **+** mở lại. Bản này chạy một tiến trình tài khoản
@@ -47,7 +68,7 @@ báo trong nhật ký; dùng giao diện chính thức của VMOS nếu cần em
 Khung dùng Shadow DOM để tách kiểu chữ/màu với trang VMOS; dữ liệu API chỉ được
 đưa lên giao diện bằng `textContent`. Mật khẩu mail/token không xuất hiện trong
 nhật ký. **Mở tài khoản** là thao tác chủ động chuyển tài khoản đang mở trong
-tab, có hộp xác nhận. **Xóa** chỉ xóa dữ liệu của tool, không xóa tài khoản trên
+tab, có hộp xác nhận. **Xóa hết** chỉ xóa dữ liệu của tool, không xóa tài khoản trên
 VMOS hay hộp thư ở Mail.tm. Đừng xóa dữ liệu trước khi xuất nếu cần giữ lại.
 
 ## Bản Python cũ trên Termux
@@ -131,7 +152,8 @@ chưa hoàn tất đăng ký/nhận máy thật vì cần người dùng giải 
 
 Các kiểm tra Node mô phỏng API và CAPTCHA, cùng giao diện bằng jsdom; không tạo
 tài khoản hay nhận máy thật. Đã kiểm tra tiến trình, khôi phục sau tải lại, dừng
-giữa CAPTCHA, chống gửi trùng, lọc OTP và việc không ghi token lên giao diện.
+giữa CAPTCHA, chống gửi trùng, lọc OTP, reset lưu lịch sử, hiện/copy thông tin
+tài khoản và việc không ghi token vào nhật ký/giao diện.
 Chưa kiểm thử trực tiếp userscript trong Tampermonkey với CAPTCHA thật.
 
 ```sh

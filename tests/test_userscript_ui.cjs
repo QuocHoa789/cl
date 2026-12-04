@@ -19,7 +19,7 @@ function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com
     url: origin, runScripts: "outside-only", pretendToBeVisual: true
   });
   const {window} = dom;
-  const requests = [], storage = new Map(saved ? [[STATE, structuredClone(saved)]] : []);
+  const requests = [], clipboard = [], storage = new Map(saved ? [[STATE, structuredClone(saved)]] : []);
   const roots = new Map();
   const original = window.Element.prototype.attachShadow;
   window.Element.prototype.attachShadow = function(options) {
@@ -32,7 +32,7 @@ function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com
   window.GM_getValue = (key, fallback) => structuredClone(storage.get(key) ?? fallback);
   window.GM_setValue = (key, value) => storage.set(key, structuredClone(value));
   window.GM_deleteValue = key => storage.delete(key);
-  window.GM_setClipboard = () => {};
+  window.GM_setClipboard = text => clipboard.push(text);
   let held = false;
   Object.defineProperty(window.navigator, "locks", {value: locks || {
     async request(name, options, callback) {
@@ -76,7 +76,7 @@ function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com
   window.eval(source);
   const root = roots.get(window.document.getElementById("vmos-trial-panel"));
   const el = id => root.getElementById(id);
-  return {dom, window, root, el, requests, storage, captchaInstances};
+  return {dom, window, root, el, requests, storage, captchaInstances, clipboard};
 }
 
 test("installed panel performs registration and free claim then restores on reload", async () => {
@@ -149,6 +149,88 @@ test("marketing page is a launcher and cannot delete cloud task state", () => {
   try {
     assert.equal(app.el("start").textContent, "Mở VMOS Cloud");
     assert.equal(app.el("clear").disabled, true);
+    assert.equal(app.el("new-account").disabled, true);
     assert.equal(app.requests.length, 0);
   } finally { app.dom.window.close(); }
+});
+
+function registeredState() {
+  return {version: 1, phase: "registered", terms: true, autoTrial: false, email: "first@example.test",
+    mailbox: {address: "first@example.test", password: "mailbox-password", token: "mail-secret", created: true},
+    session: {userId: 7, email: "first@example.test", token: "private-session"},
+    requestedAt: Date.now() - 60000, claimState: "none", logs: [], accounts: []};
+}
+
+test("credentials appear after registration, distinguish VMOS OTP from mailbox password", () => {
+  const app = setup({saved: registeredState()});
+  try {
+    assert.equal(app.el("credentials").hidden, false);
+    assert.equal(app.el("account-email").textContent, "first@example.test");
+    assert.equal(app.el("account-uid").textContent, "7");
+    assert.match(app.el("vmos-password").textContent, /Chưa đặt.*OTP/);
+    assert.equal(app.el("mail-password").value, "mailbox-password");
+    assert.equal(app.el("mail-password").type, "password");
+    app.el("reveal-password").click();
+    assert.equal(app.el("mail-password").type, "text");
+    app.el("reveal-password").click();
+    assert.equal(app.el("mail-password").type, "password");
+    app.el("copy-account").click();
+    assert.match(app.clipboard.at(-1), /Mail.tm password: mailbox-password/);
+    assert.match(app.clipboard.at(-1), /VMOS password: Chưa đặt/);
+    assert.doesNotMatch(app.clipboard.at(-1), /private-session|mail-secret/);
+    assert.doesNotMatch(app.el("logs").textContent, /mailbox-password|private-session/);
+    assert.equal(app.requests.length, 0);
+  } finally { app.dom.window.close(); }
+});
+
+test("reset archives the account without network requests and allows a fresh registration", async () => {
+  const app = setup({saved: registeredState()});
+  try {
+    app.el("new-account").click();
+    await waitFor(() => app.storage.get(STATE)?.accounts?.length === 1);
+    const reset = app.storage.get(STATE);
+    assert.equal(reset.email, "");
+    assert.equal(reset.session, null);
+    assert.equal(reset.mailbox, null);
+    assert.equal(reset.accounts[0].email, "first@example.test");
+    assert.equal(reset.accounts[0].mailbox.password, "mailbox-password");
+    assert.equal(reset.accounts[0].session.token, "private-session");
+    assert.equal(app.el("start").textContent, "Bắt đầu");
+    assert.equal(app.requests.length, 0, "reset only prepares; registration starts on explicit click");
+    assert.equal(app.el("account-email").textContent, "first@example.test");
+    assert.equal(app.el("account-select").selectedOptions[0].textContent, "Đã lưu: first@example.test");
+    app.el("start").click();
+    await waitFor(() => app.storage.get(STATE)?.session && app.el("stop").disabled);
+    const next = app.storage.get(STATE);
+    assert.notEqual(next.email, "first@example.test");
+    assert.equal(next.accounts.length, 1);
+    assert.equal(app.el("account-email").textContent, next.email);
+    app.el("account-select").value = "saved:first@example.test";
+    app.el("account-select").dispatchEvent(new app.window.Event("change"));
+    assert.equal(app.el("account-email").textContent, "first@example.test");
+    assert.equal(app.el("mail-password").type, "password");
+    assert.equal(app.el("mail-password").value, "mailbox-password");
+    const restored = setup({saved: next});
+    try {
+      assert.equal(restored.el("account-select").options.length, 2);
+      assert.equal(restored.requests.length, 0);
+    } finally { restored.dom.window.close(); }
+  } finally { app.dom.window.close(); }
+});
+
+test("cancelled reset and another active tab preserve current credentials", async () => {
+  const app = setup({saved: registeredState()});
+  try {
+    app.window.confirm = () => false;
+    app.el("new-account").click();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(app.storage.get(STATE).email, "first@example.test");
+    assert.equal(app.storage.get(STATE).accounts.length, 0);
+  } finally { app.dom.window.close(); }
+  const locked = setup({saved: registeredState(), locks: {request: async (name, options, callback) => callback(null)}});
+  try {
+    locked.el("new-account").click();
+    await waitFor(() => locked.el("status").textContent.includes("chưa reset"));
+    assert.equal(locked.storage.get(STATE).session.token, "private-session");
+  } finally { locked.dom.window.close(); }
 });

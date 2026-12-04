@@ -178,3 +178,37 @@ test("explicit server rejection releases pending login and trial for a user retr
   assert.equal(engine.state.loginPending, false);
   assert.doesNotMatch(JSON.stringify(engine.state.logs), /never-display|012345/);
 });
+
+test("new account resets only checkpoints and archives credentials atomically", () => {
+  const current = {...initial(), email: "first@example.test", terms: true, autoTrial: false,
+    mailbox: {address: "first@example.test", password: "mail-pass"},
+    session: {userId: 7, token: "vmos-secret"}, claimState: "done"};
+  let saved;
+  const engine = new Engine({load: () => current, save: value => {saved = structuredClone(value);},
+    clear: () => {throw new Error("must not delete credentials before saving");},
+    request: () => {throw new Error("no network on reset");}, captcha: () => {}});
+  engine.newAccount();
+  assert.equal(saved.email, "");
+  assert.equal(saved.requestedAt, 0);
+  assert.equal(saved.claimState, "none");
+  assert.equal(saved.terms, true);
+  assert.equal(saved.autoTrial, false);
+  assert.equal(saved.accounts[0].mailbox.password, "mail-pass");
+  assert.equal(saved.accounts[0].session.token, "vmos-secret");
+  assert.doesNotMatch(JSON.stringify(saved.logs), /mail-pass|vmos-secret/);
+  engine.newAccount();
+  assert.equal(saved.accounts.length, 1);
+});
+
+test("reset is blocked while running and preserves account when saving fails", () => {
+  const current = {...initial(), email: "first@example.test", mailbox: {password: "keep-me"}};
+  const engine = new Engine({load: () => current, save: () => {throw new Error("quota");},
+    clear: () => {}, request: () => {}, captcha: () => {}});
+  engine.controller = new AbortController();
+  assert.throws(() => engine.newAccount(), /Dừng/);
+  engine.controller = null;
+  assert.throws(() => engine.newAccount(), /chưa reset/);
+  assert.equal(engine.state.email, "first@example.test");
+  assert.equal(engine.state.mailbox.password, "keep-me");
+  assert.equal(engine.state.accounts.length, 0);
+});
