@@ -32,7 +32,7 @@
   const RESUME_KEY = "vmos-trial-tab-resume-v1";
   const VMOS_PATHS = new Set([
     "/api/user/checkEmail", "/api/sms/smsSend", "/api/user/login",
-    "/api/user/updateUserPasswordV2",
+    "/api/user/updateUserPassword", "/api/user/updateUserPasswordV2",
     "/api/user/getUserInfo", "/api/newUserGuide/getNewUserGuideConfig_V2",
     "/api/newUserGuide/getCountryList", "/api/newUserGuide/getUserReceiveEquipment"
   ]);
@@ -455,11 +455,11 @@
       const code = await this.otp(signal);
       check(signal);
       this.log("Đã nhận mã; đang đặt mật khẩu VMOS…", "password");
-      await this.vmos("/api/user/updateUserPasswordV2", {
+      await this.vmos("/api/user/updateUserPassword", {
         mobilePhone: this.state.email,
         verifyCode: code,
         newPassword: await sha256(this.state.vmosPassword)
-      }, signal, {auth: true});
+      }, signal);
       check(signal);
       this.state.vmosPasswordSet = true;
       this.log("Đã tạo mật khẩu VMOS và lưu cùng tài khoản.", "password-done");
