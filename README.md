@@ -5,6 +5,28 @@ VMOS. Có khung nhỏ theo dõi đăng ký, mail tạm và OTP tự động. CAP
 CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, Node hay Termux
 để chạy.
 
+## Mới trong v1.3.0 — sửa kẹt sau CAPTCHA
+
+- Bổ sung nút kích hoạt DOM mà SDK Aliyun yêu cầu ngay cả khi mở bằng `show()`.
+  Bật gửi kết quả ngay khi tương tác xác minh hoàn tất, vẫn để bạn tự giải.
+- Các hàm gọi lại của Aliyun và Promise chạy trong ngữ cảnh JavaScript của
+  trang VMOS; tool nhận kết quả qua sự kiện chứa chuỗi JSON. Cách này tránh
+  truyền trực tiếp hàm/đối tượng từ môi trường Tampermonkey sang SDK. Mật khẩu
+  mail và token VMOS không đi qua phần kết nối CAPTCHA.
+- Nhật ký hiển thị riêng từng bước: **Đã kết nối cửa sổ CAPTCHA** → **CAPTCHA
+  đã sẵn sàng** → **Đã nhận dữ liệu CAPTCHA. Đang yêu cầu VMOS gửi OTP…** →
+  **VMOS đã chấp nhận gửi OTP** → **Đợi mail VMOS…**.
+- Nếu SDK lỗi hoặc không khởi tạo được, tool báo lỗi thay vì chờ âm thầm;
+  nếu chưa nhận kết quả sau một phút, tool báo cách mở lại/dừng để tiếp tục.
+  VMOS trả mã chờ `1013` thì tool kiểm tra OTP đã gửi gần đây, không báo nhầm
+  thành đăng ký thất bại. Chỉ mã từ email VMOS và hộp thư đang dùng mới được đọc.
+
+Sau cập nhật, tải lại trang VMOS, kiểm tra tiêu đề **v1.3**, bấm **Tiếp tục**
+với hộp thư đang lưu. Nếu Tampermonkey hỏi quyền mới `GM_addElement`, cấp quyền
+để nối cửa sổ CAPTCHA với tool. Không cần reset để tạo mail khác chỉ vì lỗi này.
+Lưu ý: thấy hình CAPTCHA hoàn tất chưa có nghĩa VMOS đã chấp nhận gửi email;
+hãy theo dõi bước và mã lỗi trong nhật ký.
+
 ## Mới trong v1.2.0
 
 - Sửa lỗi bảng bị che khi CAPTCHA xuất hiện: tool không còn hạ lớp hiển thị
@@ -158,7 +180,7 @@ Mail.tm là mail tạm, không đảm bảo giữ hộp thư lâu dài; đừng 
 một tài khoản quan trọng.
 
 Luồng email/OTP và API được đối chiếu với frontend công khai VMOS phiên bản
-`3.12.031636` ngày 03/12/2026 và
+`3.12.042030` ngày 04/12/2026 và
 [hướng dẫn chính thức](https://www.vmoscloud.com/help/ways-to-sign-up-vmoscloud-account.html).
 API frontend có thể thay đổi. Đã kiểm tra trực tiếp lệnh `status` và danh sách
 tên miền Mail.tm. Các luồng đăng ký, đọc OTP và nhận máy có kiểm tra mô phỏng;
@@ -170,7 +192,8 @@ Các kiểm tra Node mô phỏng API và CAPTCHA, cùng giao diện bằng jsdom
 tài khoản hay nhận máy thật. Đã kiểm tra tiến trình, khôi phục sau tải lại, dừng
 giữa CAPTCHA, chống gửi trùng, lọc OTP, reset lưu lịch sử, hiện/copy thông tin
 tài khoản, tự mở tài khoản, tiếp tục trial đúng tab, khôi phục khung khi trang
-thay nội dung và việc không ghi token vào nhật ký/giao diện.
+thay nội dung, truyền CAPTCHA giữa hai môi trường JavaScript khác nhau, mã chờ
+`1013`, lỗi khởi tạo/dọn dẹp SDK và việc không ghi token vào nhật ký/giao diện.
 Chưa kiểm thử trực tiếp userscript trong Tampermonkey với CAPTCHA thật.
 
 ```sh
@@ -189,3 +212,6 @@ Tài liệu API dùng để đối chiếu:
 
 - [Tampermonkey GM_xmlhttpRequest](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_xmlhttpRequest)
 - [Tài liệu Mail.tm](https://docs.mail.tm/)
+- [Aliyun: tích hợp CAPTCHA V2](https://www.alibabacloud.com/help/en/captcha/captcha2-0/user-guide/client-access)
+- [Aliyun FAQ: cần nút kích hoạt kể cả khi dùng show()](https://www.alibabacloud.com/help/en/captcha/captcha2-0/user-guide/captcha-2-0-client-access-faq)
+- [Tampermonkey: ngữ cảnh thực thi](https://www.tampermonkey.net/documentation.php?locale=en&q=sandbox)

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VMOS Trial — Mail & Progress
 // @namespace    local.vmos-trial
-// @version      1.2.0
+// @version      1.3.0
 // @description  Bảng nhỏ theo dõi đăng ký VMOS: Mail.tm, OTP tự động, nhận trial với CAPTCHA thủ công.
 // @match        https://cloud.vmoscloud.com/*
 // @match        https://www.vmoscloud.com/*
@@ -12,7 +12,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_setClipboard
-// @grant        unsafeWindow
+// @grant        GM_addElement
 // @connect      api.mail.tm
 // @connect      api.vmoscloud.com
 // @homepageURL  https://www.vmoscloud.com/
@@ -247,7 +247,7 @@
         headers, ...(body === undefined ? {} : {data: JSON.stringify(body)})}, signal);
     }
 
-    async vmos(path, body, signal, {auth = false, raw = false} = {}) {
+    async vmos(path, body, signal, {auth = false, raw = false, allowCodes = []} = {}) {
       const base = path.split("?")[0];
       if (!VMOS_PATHS.has(base)) throw new ToolError("Đường dẫn VMOS không hợp lệ.");
       const headers = {
@@ -263,7 +263,7 @@
       const result = await this.request({url: API + path,
         method: body === undefined ? "GET" : "POST", headers,
         ...(body === undefined ? {} : {data: JSON.stringify(body)})}, signal);
-      if (result.code !== 200) {
+      if (result.code !== 200 && !allowCodes.includes(result.code)) {
         // Only print the numeric error code, never API messages or tokens.
         const code = Number.isSafeInteger(result.code) ? result.code : "unknown";
         const error = new ToolError(`VMOS từ chối (code=${code}). Kiểm tra ưu đãi, CAPTCHA hoặc tên miền mail.`);
@@ -321,13 +321,33 @@
       this.log("Giải CAPTCHA gửi OTP trong cửa sổ Aliyun.", "captcha");
       await this.captcha(async proof => {
         check(signal);
+        const previousRequestedAt = this.state.requestedAt;
+        const previousOtpNotBefore = this.state.otpNotBefore;
         this.state.requestedAt = this.now();
-        this.state.phase = "sending";
-        this.persist();
-        await this.vmos("/api/sms/smsSend", {
-          smsType: 2, mobilePhone: this.state.email, captchaVerifyParam: proof
-        }, signal);
-        this.log("VMOS đã chấp nhận gửi OTP.", "otp");
+        this.state.otpNotBefore = this.state.requestedAt - 5000;
+        this.log("Đã nhận dữ liệu CAPTCHA. Đang yêu cầu VMOS gửi OTP…", "sending");
+        let response;
+        try {
+          response = await this.vmos("/api/sms/smsSend", {
+            smsType: 2, mobilePhone: this.state.email, captchaVerifyParam: proof
+          }, signal, {raw: true, allowCodes: [1013]});
+        } catch (error) {
+          // A definite server rejection sent no code; let Tiếp tục open a new
+          // challenge. A timed-out request keeps its timestamp for safe polling.
+          if (error?.retryable) {
+            this.state.requestedAt = previousRequestedAt;
+            this.state.otpNotBefore = previousOtpNotBefore;
+            this.persist();
+          }
+          throw error;
+        }
+        if (response.code === 1013) {
+          this.state.otpNotBefore = Math.max(previousRequestedAt ? previousRequestedAt - 5000 : 0,
+            this.state.requestedAt - 180000);
+          this.log("VMOS báo OTP đã được yêu cầu gần đây (1013). Đang kiểm tra mã đã gửi, không gửi lặp.", "otp");
+        } else {
+          this.log("VMOS đã chấp nhận gửi OTP.", "otp");
+        }
       }, signal);
       check(signal);
     }
@@ -347,7 +367,8 @@
           check(signal);
           seen.add(summary.id);
           const received = Date.parse(detail.createdAt || summary.createdAt || "");
-          if (!Number.isFinite(received) || received < this.state.requestedAt - 5000) continue;
+          const notBefore = Number.isFinite(this.state.otpNotBefore) ? this.state.otpNotBefore : this.state.requestedAt - 5000;
+          if (!Number.isFinite(received) || received < notBefore) continue;
           const code = extractOTP(detail, this.parseHTML);
           if (code) return code;
         }
@@ -468,13 +489,117 @@
     }
   }
 
-  function createCaptcha(page, mount, notify) {
+  // This function is serialized into a page-context script. Its callbacks and
+  // Promise objects must belong to the same JavaScript realm as the Aliyun SDK.
+  // The bridge carries only CAPTCHA data/results, never mailbox or VMOS tokens.
+  function captchaPageBridge(options) {
+    "use strict";
+    const {mountId, fromPage, toPage} = options;
+    const mount = document.getElementById(mountId);
+    if (!mount) return;
+    let instance, cancelled = false, submitted = false, resolveVerification, script, loadTimer;
+    const report = (type, extra = {}) => mount.dispatchEvent(new CustomEvent(fromPage, {
+      detail: JSON.stringify({type, ...extra})
+    }));
+    function teardown() {
+      cancelled = true;
+      clearTimeout(loadTimer);
+      mount.removeEventListener(toPage, command);
+      if (resolveVerification) {
+        resolveVerification({captchaResult: false, bizResult: false});
+        resolveVerification = null;
+      }
+      try {
+        if (instance?.destroyCaptcha) instance.destroyCaptcha(); else instance?.hide?.();
+      } catch { /* Cleanup must not strand the userscript's waiting Promise. */ }
+    }
+    function show() {
+      if (cancelled) return;
+      try { instance?.show?.(); }
+      catch { report("error", {code: "show-failed"}); }
+    }
+    function command(event) {
+      if (typeof event.detail !== "string") return;
+      let message;
+      try { message = JSON.parse(event.detail); } catch { return; }
+      if (message.type === "show") show();
+      else if (message.type === "destroy") teardown();
+      else if (message.type === "result" && resolveVerification) {
+        const resolve = resolveVerification;
+        resolveVerification = null;
+        resolve({captchaResult: message.ok === true, bizResult: message.ok === true});
+      }
+    }
+    mount.addEventListener(toPage, command);
+    report("connected");
+    (async () => {
+      if (typeof window.initAliyunCaptcha !== "function") {
+        // Preserve VMOS's settings if the application initialized the SDK first.
+        if (!window.AliyunCaptchaConfig) window.AliyunCaptchaConfig = {region: "sgp", prefix: "69r0rc"};
+        await new Promise((resolve, reject) => {
+          script = document.createElement("script");
+          script.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
+          script.onload = () => {clearTimeout(loadTimer); resolve();};
+          script.onerror = () => {clearTimeout(loadTimer); reject(new Error("sdk-load"));};
+          loadTimer = setTimeout(() => reject(new Error("sdk-load-timeout")), 20000);
+          document.head.append(script);
+        });
+      }
+      if (cancelled) return;
+      if (typeof window.initAliyunCaptcha !== "function") throw new Error("sdk-unavailable");
+      // Required even when displaying the puzzle with instance.show(). Keep this
+      // real DOM button separate from VMOS's own login and CAPTCHA controls.
+      const button = document.createElement("button");
+      button.id = mountId + "-trigger";
+      button.type = "button";
+      button.hidden = true;
+      button.textContent = "VMOS helper verification";
+      mount.append(button);
+      await window.initAliyunCaptcha({
+        SceneId: "5jvar3wp", prefix: "69r0rc", region: "sgp", mode: "popup",
+        element: "#" + mountId, button: "#" + button.id, immediate: true,
+        slideStyle: {width: 360, height: 40}, language: "en", timeout: 15000,
+        getInstance(value) {
+          if (cancelled) {try {value.destroyCaptcha?.();} catch {} return;}
+          instance = value;
+          report("ready");
+          show();
+        },
+        captchaVerifyCallback(proof) {
+          if (cancelled || submitted || typeof proof !== "string" || !proof || proof.length > 65536) {
+            return Promise.resolve({captchaResult: false, bizResult: false});
+          }
+          submitted = true;
+          return new Promise(resolve => {
+            resolveVerification = resolve;
+            report("proof", {proof});
+          });
+        },
+        onBizResultCallback(ok) {report("business-result", {ok: ok === true});},
+        onError(error) {
+          const code = typeof error === "string" ? error : error?.code || error?.Code || "sdk-error";
+          report("error", {code: String(code).replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 80) || "sdk-error"});
+        }
+      });
+    })().catch(() => {if (!cancelled) report("error", {code: "sdk-initialization"});});
+  }
+
+  function createCaptcha(mount, notify, {progress = () => {}, inject, random = freshSecret} = {}) {
     return (submit, signal) => new Promise((resolve, reject) => {
       check(signal);
-      let instance, finished = false, submitted = false;
+      const fromPage = "vmos-captcha-out-" + random(12);
+      const toPage = "vmos-captcha-in-" + random(12);
+      let finished = false, submitted = false, businessDone = false, bridgeScript;
+      let initTimer, hintTimer, finishTimer;
+      const send = message => mount.dispatchEvent(new CustomEvent(toPage, {detail: JSON.stringify(message)}));
       const cleanup = () => {
+        clearTimeout(initTimer);
+        clearTimeout(hintTimer);
+        clearTimeout(finishTimer);
         signal.removeEventListener("abort", stop);
-        if (instance?.destroyCaptcha) instance.destroyCaptcha(); else instance?.hide?.();
+        mount.removeEventListener(fromPage, receive);
+        send({type: "destroy"});
+        bridgeScript?.remove();
         notify(null);
         mount.replaceChildren();
       };
@@ -486,56 +611,65 @@
       };
       const stop = () => finish(aborted());
       signal.addEventListener("abort", stop, {once: true});
-      // A cancelled/closed popup remains reopenable from the panel.
-      notify(() => instance?.show());
-      (async () => {
-        if (typeof page.initAliyunCaptcha !== "function") {
-          await new Promise((loaded, failed) => {
-            const script = document.createElement("script");
-            let timer;
-            const done = error => {
-              clearTimeout(timer);
-              signal.removeEventListener("abort", cancel);
-              script.onload = script.onerror = null;
-              if (error) { script.remove(); failed(error); } else loaded();
-            };
-            const cancel = () => done(aborted());
-            script.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
-            script.onload = () => done();
-            script.onerror = () => done(new ToolError("Không tải được CAPTCHA Aliyun; kiểm tra chặn script."));
-            timer = setTimeout(() => done(new ToolError("Tải CAPTCHA quá lâu; thử lại sau.")), 25000);
-            signal.addEventListener("abort", cancel, {once: true});
-            document.head.append(script);
-          });
-        }
-        check(signal);
-        if (typeof page.initAliyunCaptcha !== "function") throw new ToolError("Không truy cập được CAPTCHA của trang.");
-        page.initAliyunCaptcha({
-          SceneId: "5jvar3wp", prefix: "69r0rc", mode: "popup",
-          element: "#" + mount.id, region: "sgp", language: "en",
-          slideStyle: {width: Math.min(360, window.innerWidth - 40), height: 40},
-          getInstance(value) {
-            if (finished || signal.aborted) { value.destroyCaptcha?.(); return; }
-            instance = value;
-            notify(() => instance.show());
-            instance.show();
-          },
-          async captchaVerifyCallback(proof) {
-            if (finished || submitted || !proof || signal.aborted) return {captchaResult: false};
+      async function receive(event) {
+        if (finished || typeof event.detail !== "string") return;
+        let message;
+        try {message = JSON.parse(event.detail);} catch {return;}
+        try {
+          if (message.type === "connected") {
+            progress("Đã kết nối cửa sổ CAPTCHA với tool; đang khởi tạo Aliyun…");
+          } else if (message.type === "ready") {
+            clearTimeout(initTimer);
+            notify(() => send({type: "show"}));
+            progress("CAPTCHA đã sẵn sàng. Giải trong cửa sổ Aliyun để gửi mã xác minh.");
+            clearTimeout(hintTimer);
+            hintTimer = setTimeout(() => {
+              if (!finished && !submitted) progress("Tool chưa nhận dữ liệu CAPTCHA. Nếu đã giải, bấm Mở lại CAPTCHA hoặc Dừng rồi Tiếp tục; không cần reset tài khoản.");
+            }, 60000);
+          } else if (message.type === "proof") {
+            if (submitted || typeof message.proof !== "string" || !message.proof || message.proof.length > 65536) return;
             submitted = true;
-            try {
-              await submit(proof);
-              // Defer destruction until Aliyun receives the business result.
-              setTimeout(() => finish(), 0);
-              return {captchaResult: true};
-            } catch (error) {
-              setTimeout(() => finish(error), 0);
-              return {captchaResult: false};
+            clearTimeout(initTimer);
+            clearTimeout(hintTimer);
+            check(signal);
+            await submit(message.proof);
+            if (finished) return;
+            businessDone = true;
+            send({type: "result", ok: true});
+            // Some SDK versions omit onBizResultCallback. Still wait until the
+            // page-context Promise receives the actual server-confirmed result.
+            finishTimer = setTimeout(() => finish(), 100);
+          } else if (message.type === "business-result") {
+            if (businessDone) {
+              clearTimeout(finishTimer);
+              finishTimer = setTimeout(() => finish(), 0);
             }
-          },
-          onBizResultCallback() {}
-        });
-      })().catch(finish);
+          } else if (message.type === "error") {
+            const code = typeof message.code === "string" ? message.code.replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 80) : "sdk-error";
+            finish(new ToolError("CAPTCHA Aliyun gặp lỗi (" + code + "). Bấm Tiếp tục để thử lại."));
+          }
+        } catch (error) {
+          if (!finished) {
+            send({type: "result", ok: false});
+            finishTimer = setTimeout(() => finish(error), 0);
+          }
+        }
+      }
+      mount.addEventListener(fromPage, receive);
+      notify(() => send({type: "show"}));
+      initTimer = setTimeout(() => finish(new ToolError("CAPTCHA chưa kết nối/khởi tạo được sau 25 giây. Kiểm tra quyền Tampermonkey hoặc chặn script; bấm Tiếp tục để thử lại.")), 25000);
+      const code = "(" + captchaPageBridge.toString() + ")(" + JSON.stringify({mountId: mount.id, fromPage, toPage}) + ");";
+      try {
+        if (inject) bridgeScript = inject(code);
+        else if (typeof GM_addElement === "function") bridgeScript = GM_addElement(document.head, "script", {textContent: code});
+        else {
+          bridgeScript = document.createElement("script");
+          bridgeScript.textContent = code;
+          document.head.append(bridgeScript);
+        }
+      } catch {
+        finish(new ToolError("Không kết nối được CAPTCHA với trang. Cập nhật/cấp quyền userscript trong Tampermonkey rồi thử lại."));
+      }
     });
   }
 
@@ -574,7 +708,7 @@
         #captcha-strip-status{display:block;max-height:34px;overflow:hidden;line-height:1.4}
       </style>
       <section class="box" aria-label="VMOS Trial">
-        <header><strong>VMOS Trial <small>v1.2</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <header><strong>VMOS Trial <small>v1.3</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
         <div id="captcha-strip" hidden><span id="captcha-strip-status" role="status">Đang chờ bạn giải CAPTCHA.</span><div class="buttons"><button id="captcha-reopen">Mở lại CAPTCHA</button><button id="captcha-stop">Dừng</button></div></div>
         <div class="body" id="body">
           <p class="muted">Mail + OTP tự động · CAPTCHA bạn tự giải.</p>
@@ -694,7 +828,7 @@
         openBrowserAccount(session, {storage: localStorage, tabStorage: sessionStorage, navigate, resumeTrial});
         return true;
       },
-      captcha: createCaptcha(typeof unsafeWindow === "undefined" ? window : unsafeWindow, mount, fn => {
+      captcha: createCaptcha(mount, fn => {
         reopen = fn;
         el("captcha").hidden = !fn;
         if (fn && !captchaMode) {
@@ -711,7 +845,7 @@
         // Use a small control strip above the CAPTCHA mask, leaving the puzzle
         // area clear. Never lower the helper underneath a full-screen overlay.
         keepVisible();
-      }),
+      }, {progress: message => engine.log(message)}),
       update(state, busy) {
         el("email").textContent = state.email || "Chưa tạo email";
         const last = state.logs.at(-1)?.message;
@@ -865,7 +999,7 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = {Engine, ToolError, extractOTP, transport, createCaptcha, initial, install, KEY,
+    module.exports = {Engine, ToolError, extractOTP, transport, createCaptcha, captchaPageBridge, initial, install, KEY,
       RESUME_KEY, openBrowserAccount, takeTrialResume};
   } else {
     install();

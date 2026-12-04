@@ -270,3 +270,43 @@ test("a pending free-trial claim is never resumed automatically after login", ()
   assert.equal(takeTrialResume(state, {storage, tabStorage, now: () => 11000}), false);
   assert.equal(tabStorage.getItem(RESUME_KEY), null);
 });
+
+test("CAPTCHA handoff logs sending before requesting the OTP endpoint", async () => {
+  const engine = new Engine({load: () => ({...initial(), email: "a@example.test"}),
+    save: () => {}, clear: () => {}, now: () => 200000,
+    captcha: submit => submit("proof"),
+    request: async options => {
+      if (options.url.includes("checkEmail")) return {code: 200, data: true};
+      assert.equal(engine.state.phase, "sending");
+      assert.match(engine.state.logs.at(-1).message, /Đã nhận dữ liệu CAPTCHA/);
+      return {code: 200};
+    }});
+  await engine.sendCode(new AbortController().signal);
+  assert.equal(engine.state.phase, "otp");
+  assert.match(engine.state.logs.at(-1).message, /chấp nhận gửi OTP/);
+});
+
+test("VMOS cooldown 1013 polls the already-requested OTP instead of declaring failure", async () => {
+  const now = Date.parse("2026-12-04T12:00:00Z");
+  const engine = new Engine({load: () => ({...initial(), email: "a@example.test", mailbox: {token: "mail-token"}}),
+    save: () => {}, clear: () => {}, now: () => now, captcha: submit => submit("proof"),
+    request: async options => {
+      if (options.url.includes("checkEmail")) return {code: 200, data: true};
+      if (options.url.includes("smsSend")) return {code: 1013};
+      if (options.url.endsWith("?page=1")) return {"hydra:member": [{id: "already-sent"}]};
+      return {from: {address: "notify@vmoscloud.com"}, subject: "OTP: 012345",
+        createdAt: new Date(now - 40000).toISOString()};
+    }});
+  const signal = new AbortController().signal;
+  await engine.sendCode(signal);
+  assert.match(engine.state.logs.at(-1).message, /1013/);
+  assert.equal(await engine.otp(signal), "012345");
+});
+
+test("definite send rejection restores the unsent checkpoint for a fresh manual challenge", async () => {
+  const engine = new Engine({load: () => ({...initial(), email: "a@example.test"}),
+    save: () => {}, clear: () => {}, now: () => 200000, captcha: submit => submit("proof"),
+    request: async options => options.url.includes("checkEmail") ? {code: 200, data: true} : {code: 400}});
+  await assert.rejects(engine.sendCode(new AbortController().signal), /VMOS từ chối/);
+  assert.equal(engine.state.requestedAt, 0);
+});

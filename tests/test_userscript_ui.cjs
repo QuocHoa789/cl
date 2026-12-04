@@ -40,6 +40,13 @@ function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com
   window.GM_setValue = (key, value) => storage.set(key, structuredClone(value));
   window.GM_deleteValue = key => storage.delete(key);
   window.GM_setClipboard = text => clipboard.push(text);
+  window.GM_addElement = (parent, tag, attributes) => {
+    const element = window.document.createElement(tag);
+    Object.assign(element, attributes);
+    parent.append(element);
+    if (tag === "script" && attributes.textContent) window.eval(attributes.textContent);
+    return element;
+  };
   let held = false;
   Object.defineProperty(window.navigator, "locks", {value: locks || {
     async request(name, options, callback) {
@@ -50,10 +57,16 @@ function setup({saved, captchaAuto = true, origin = "https://cloud.vmoscloud.com
   }});
   const captchaInstances = [];
   window.initAliyunCaptcha = config => {
+    assert.ok(config.button, "Aliyun requires a real trigger even when using show()");
+    assert.ok(window.document.querySelector(config.button));
+    assert.equal(config.immediate, true);
     const instance = {show() {}, hide() {}, destroyCaptcha() {}};
     captchaInstances.push(config);
     config.getInstance(instance);
-    if (captchaAuto) window.queueMicrotask(() => config.captchaVerifyCallback("human-proof"));
+    if (captchaAuto) window.queueMicrotask(async () => {
+      const result = await config.captchaVerifyCallback("human-proof");
+      config.onBizResultCallback(result.bizResult);
+    });
   };
   window.GM_xmlhttpRequest = options => {
     const url = new URL(options.url);
