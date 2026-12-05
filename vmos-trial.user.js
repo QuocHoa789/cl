@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VMOS Trial — Mail & Progress
 // @namespace    local.vmos-trial
-// @version      1.4.0
+// @version      1.4.1
 // @description  Bảng nhỏ theo dõi đăng ký VMOS: Mail.tm, OTP tự động, nhận trial với CAPTCHA thủ công.
 // @match        https://cloud.vmoscloud.com/*
 // @match        https://www.vmoscloud.com/*
@@ -61,9 +61,37 @@
     crypto.getRandomValues(bytes);
     return Array.from(bytes, byte => alphabet[byte % alphabet.length]).join("");
   };
-  const sha256 = async value => Array.from(new Uint8Array(await crypto.subtle.digest(
-    "SHA-256", new TextEncoder().encode(value)
-  )), byte => byte.toString(16).padStart(2, "0")).join("");
+  const md5 = value => {
+    const bytes = new TextEncoder().encode(value);
+    const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
+    const message = new Uint8Array(paddedLength);
+    message.set(bytes);
+    message[bytes.length] = 0x80;
+    const view = new DataView(message.buffer);
+    view.setUint32(paddedLength - 8, bytes.length * 8, true);
+    const shifts = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    const constants = Array.from({length: 64}, (_, index) =>
+      Math.floor(Math.abs(Math.sin(index + 1)) * 0x100000000) >>> 0);
+    let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    for (let offset = 0; offset < paddedLength; offset += 64) {
+      let a = a0, b = b0, c = c0, d = d0;
+      for (let i = 0; i < 64; i++) {
+        let f, g, shift;
+        if (i < 16) { f = (b & c) | (~b & d); g = i; shift = shifts[i % 4]; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; shift = shifts[4 + i % 4]; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; shift = shifts[8 + i % 4]; }
+        else { f = c ^ (b | ~d); g = (7 * i) % 16; shift = shifts[12 + i % 4]; }
+        const word = view.getUint32(offset + g * 4, true);
+        const sum = (a + f + constants[i] + word) | 0;
+        const rotated = (sum << shift) | (sum >>> (32 - shift));
+        [a, b, c, d] = [d, (b + rotated) | 0, b, c];
+      }
+      a0 = (a0 + a) | 0; b0 = (b0 + b) | 0;
+      c0 = (c0 + c) | 0; d0 = (d0 + d) | 0;
+    }
+    return [a0, b0, c0, d0].map(word => [0, 8, 16, 24]
+      .map(shift => ((word >>> shift) & 0xff).toString(16).padStart(2, "0")).join("")).join("");
+  };
 
   function openBrowserAccount(session, {storage, tabStorage, navigate, resumeTrial = false, now = Date.now}) {
     if (typeof session?.token !== "string" || !session.token || !session.userId) {
@@ -458,7 +486,7 @@
       await this.vmos("/api/user/updateUserPassword", {
         mobilePhone: this.state.email,
         verifyCode: code,
-        newPassword: await sha256(this.state.vmosPassword)
+        newPassword: md5(this.state.vmosPassword)
       }, signal);
       check(signal);
       this.state.vmosPasswordSet = true;
@@ -782,7 +810,7 @@
         #captcha-strip-status{display:block;max-height:34px;overflow:hidden;line-height:1.4}
       </style>
       <section class="box" aria-label="VMOS Trial">
-        <header><strong>VMOS Trial <small>v1.4</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <header><strong>VMOS Trial <small>v1.4.1</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
         <div id="captcha-strip" hidden><span id="captcha-strip-status" role="status">Đang chờ bạn giải CAPTCHA.</span><div class="buttons"><button id="captcha-reopen">Mở lại CAPTCHA</button><button id="captcha-stop">Dừng</button></div></div>
         <div class="body" id="body">
           <p class="muted">Mail + OTP tự động · CAPTCHA bạn tự giải.</p>

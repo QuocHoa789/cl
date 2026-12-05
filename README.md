@@ -5,6 +5,14 @@ VMOS. Có khung nhỏ theo dõi đăng ký, mail tạm và OTP tự động. CAP
 CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, Node hay Termux
 để chạy.
 
+## Mới trong v1.4.1 — sửa bước đặt mật khẩu VMOS
+
+- Gọi endpoint `updateUserPassword` (bỏ hậu tố `V2`) và không gửi header `Token`
+  khi đặt mật khẩu, đúng với API hiện tại của VMOS.
+- Mật khẩu gửi lên được băm bằng MD5 thay vì SHA-256.
+- Không đổi luồng đăng ký, đọc OTP hay nhận trial; chỉ sửa bước tạo mật khẩu sau
+  khi xác minh OTP.
+
 ## Mới trong v1.4.0 — tự tạo mật khẩu VMOS
 
 - Sau khi đăng ký OTP, tool tự tạo mật khẩu VMOS ngẫu nhiên, yêu cầu mã xác minh
@@ -31,7 +39,7 @@ CAPTCHA nhận máy được giải thủ công. Bản web không cần Python, 
   VMOS trả mã chờ `1013` thì tool kiểm tra OTP đã gửi gần đây, không báo nhầm
   thành đăng ký thất bại. Chỉ mã từ email VMOS và hộp thư đang dùng mới được đọc.
 
-Sau cập nhật, tải lại trang VMOS, kiểm tra tiêu đề **v1.4**, bấm **Tiếp tục**
+Sau cập nhật, tải lại trang VMOS, kiểm tra tiêu đề **v1.4.1**, bấm **Tiếp tục**
 với hộp thư đang lưu. Nếu Tampermonkey hỏi quyền mới `GM_addElement`, cấp quyền
 để nối cửa sổ CAPTCHA với tool. Không cần reset để tạo mail khác chỉ vì lỗi này.
 Lưu ý: thấy hình CAPTCHA hoàn tất chưa có nghĩa VMOS đã chấp nhận gửi email;
