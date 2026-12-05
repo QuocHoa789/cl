@@ -1,5 +1,6 @@
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
+const {createHash} = require("node:crypto");
 const {Engine, ToolError, extractOTP, initial, openBrowserAccount, takeTrialResume, RESUME_KEY} = require("../vmos-trial.user.js");
 
 const delay = () => Promise.resolve();
@@ -11,6 +12,57 @@ test("extractOTP accepts only a unique VMOS code from an allowed sender", () => 
     subject: "OTP: 012345", text: ""}), null);
   assert.equal(extractOTP({from: {address: "no-reply@vmoscloud.com"},
     subject: "012345 654321", text: ""}), null);
+});
+
+test("password setup uses the current authenticated VMOS request headers and payload", async () => {
+  const now = Date.parse("2026-12-05T12:00:00Z");
+  const calls = [];
+  const saved = {...initial(), email: "a@example.test", vmosPassword: "SafePass123!",
+    mailbox: {address: "a@example.test", password: "mail-pass", created: true},
+    session: {token: "session-token", userId: 7}};
+  const engine = new Engine({load: () => saved, save: () => {}, clear: () => {},
+    now: () => now, sleep: delay, activateSession: async () => false,
+    readBrowserSession: () => ({token: "refreshed-session", userId: 7}),
+    request: async options => {
+      const url = new URL(options.url);
+      calls.push({...options, parsed: url});
+      if (url.hostname === "api.mail.tm" && url.pathname === "/token") return {token: "mail-token"};
+      if (url.hostname === "api.mail.tm" && url.pathname === "/messages") {
+        return {"hydra:member": [{id: "otp", createdAt: new Date(now).toISOString()}]};
+      }
+      if (url.hostname === "api.mail.tm" && url.pathname === "/messages/otp") {
+        return {from: {address: "notify@vmoscloud.com"}, createdAt: new Date(now).toISOString(),
+          subject: "Verification code: 012345", text: ""};
+      }
+      if (url.pathname.endsWith("/smsSend")) return {code: 200};
+      if (url.pathname.endsWith("/updateUserPasswordV2")) return {code: 200, data: {}};
+      throw new Error("unexpected request " + options.url);
+    }});
+  await engine.run({terms: true, autoTrial: false, setPasswordOnly: true});
+  const sms = calls.find(call => call.parsed.pathname.endsWith("/smsSend"));
+  const update = calls.find(call => call.parsed.pathname.endsWith("/updateUserPasswordV2"));
+  assert.ok(sms);
+  assert.ok(update);
+  for (const call of [sms, update]) {
+    assert.equal(call.headers.appVersion, "312051517");
+    assert.equal(call.headers.requestsource, "wechat-miniapp");
+    assert.equal(call.headers.SupplierType, "0");
+    assert.equal(call.headers.Token, "refreshed-session");
+    assert.equal(call.headers.userId, "7");
+  }
+  assert.deepEqual(JSON.parse(update.data), {
+    mobilePhone: "a@example.test", verifyCode: "012345",
+    newPassword: createHash("md5").update("SafePass123!").digest("hex")
+  });
+  assert.equal(engine.state.vmosPasswordSet, true);
+  assert.equal(engine.state.session.token, "refreshed-session");
+});
+
+test("VMOS code 2017 is explained as an invalid session", async () => {
+  const engine = new Engine({load: () => ({...initial(), session: {token: "stale", userId: 7}}),
+    request: async () => ({code: 2017}), save: () => {}, clear: () => {}});
+  await assert.rejects(engine.vmos("/api/user/getUserInfo", undefined,
+    new AbortController().signal, {auth: true}), /phiên đăng nhập \(2017\).*đăng nhập lại/i);
 });
 
 test("engine creates one mailbox, preserves state and sends a verified OTP", async () => {

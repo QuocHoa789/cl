@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VMOS Trial — Mail & Progress
 // @namespace    local.vmos-trial
-// @version      1.4.1
+// @version      1.4.3
 // @description  Bảng nhỏ theo dõi đăng ký VMOS: Mail.tm, OTP tự động, nhận trial với CAPTCHA thủ công.
 // @match        https://cloud.vmoscloud.com/*
 // @match        https://www.vmoscloud.com/*
@@ -28,6 +28,7 @@
   const SITE = "https://cloud.vmoscloud.com";
   const MAIL = "https://api.mail.tm";
   const API = "https://api.vmoscloud.com/vcpcloud";
+  const APP_VERSION = "312051517";
   const KEY = "vmos-trial-state-v1";
   const RESUME_KEY = "vmos-trial-tab-resume-v1";
   const VMOS_PATHS = new Set([
@@ -224,8 +225,10 @@
 
   class Engine {
     constructor({request, load, save, clear, captcha, update = () => {}, activateSession = async () => false,
+      readBrowserSession = () => null,
       now = Date.now, sleep = pause, random = freshSecret, parseHTML = textHTML}) {
-      Object.assign(this, {request, save, clear, captcha, update, activateSession, now, sleep, random, parseHTML});
+      Object.assign(this, {request, save, clear, captcha, update, activateSession,
+        readBrowserSession, now, sleep, random, parseHTML});
       const saved = load();
       this.state = saved?.version === 1 ? {...initial(), ...saved} : initial();
       this.state.logs = Array.isArray(this.state.logs) ? this.state.logs.slice(-40) : [];
@@ -291,8 +294,14 @@
       if (!VMOS_PATHS.has(base)) throw new ToolError("Đường dẫn VMOS không hợp lệ.");
       const headers = {
         "Content-Type": "application/json", "Accept-Language": "en", clientType: "web",
-        "X-Tenant": "vmoscloud", registrationClientType: "h5", channel: "web"
+        "X-Tenant": "vmoscloud", appVersion: APP_VERSION,
+        requestsource: "wechat-miniapp", SupplierType: "0"
       };
+      if (base === "/api/user/login") {
+        headers.registrationClientType = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i
+          .test(globalThis.navigator?.userAgent || "") ? "h5" : "web";
+        headers.channel = "web";
+      }
       if (auth) {
         const session = this.state.session;
         if (!session?.token || !session.userId) throw new ToolError("Chưa có phiên VMOS.");
@@ -305,7 +314,10 @@
       if (result.code !== 200 && !allowCodes.includes(result.code)) {
         // Only print the numeric error code, never API messages or tokens.
         const code = Number.isSafeInteger(result.code) ? result.code : "unknown";
-        const error = new ToolError(`VMOS từ chối (code=${code}). Kiểm tra ưu đãi, CAPTCHA hoặc tên miền mail.`);
+        const message = code === 2017
+          ? "VMOS từ chối phiên đăng nhập (2017). Hãy đăng nhập lại trên trang VMOS chính thức rồi thử lại."
+          : `VMOS từ chối (code=${code}). Kiểm tra ưu đãi, CAPTCHA hoặc tên miền mail.`;
+        const error = new ToolError(message);
         error.retryable = true;
         throw error;
       }
@@ -446,6 +458,16 @@
       if (!this.state.session || !this.state.mailbox?.address || !this.state.mailbox?.password) {
         throw new ToolError("Cần tài khoản VMOS và hộp thư đang mở để tạo mật khẩu.");
       }
+      try {
+        const current = this.readBrowserSession();
+        if (current?.token && current.userId &&
+            String(current.userId) === String(this.state.session.userId) &&
+            current.token !== this.state.session.token) {
+          this.state.session.token = current.token;
+          this.persist();
+          this.log("Đã đồng bộ phiên VMOS mới cho cùng tài khoản.", "session");
+        }
+      } catch { /* Keep the saved session when browser storage is unavailable. */ }
       const mailboxToken = await this.mail("/token", {
         address: this.state.mailbox.address, password: this.state.mailbox.password
       }, signal);
@@ -467,7 +489,7 @@
       try {
         const response = await this.vmos("/api/sms/smsSend", {
           smsType: 6, mobilePhone: this.state.email
-        }, signal, {raw: true, allowCodes: [1013]});
+        }, signal, {auth: true, raw: true, allowCodes: [1013]});
         if (response.code === 1013) {
           this.state.otpNotBefore = Math.max(previousRequestedAt ? previousRequestedAt - 5000 : 0,
             requestedAt - 180000);
@@ -483,11 +505,11 @@
       const code = await this.otp(signal);
       check(signal);
       this.log("Đã nhận mã; đang đặt mật khẩu VMOS…", "password");
-      await this.vmos("/api/user/updateUserPassword", {
+      await this.vmos("/api/user/updateUserPasswordV2", {
         mobilePhone: this.state.email,
         verifyCode: code,
         newPassword: md5(this.state.vmosPassword)
-      }, signal);
+      }, signal, {auth: true});
       check(signal);
       this.state.vmosPasswordSet = true;
       this.log("Đã tạo mật khẩu VMOS và lưu cùng tài khoản.", "password-done");
@@ -810,7 +832,7 @@
         #captcha-strip-status{display:block;max-height:34px;overflow:hidden;line-height:1.4}
       </style>
       <section class="box" aria-label="VMOS Trial">
-        <header><strong>VMOS Trial <small>v1.4.1</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
+        <header><strong>VMOS Trial <small>v1.4.3</small></strong><button id="fold" title="Thu gọn" aria-expanded="true">−</button></header>
         <div id="captcha-strip" hidden><span id="captcha-strip-status" role="status">Đang chờ bạn giải CAPTCHA.</span><div class="buttons"><button id="captcha-reopen">Mở lại CAPTCHA</button><button id="captcha-stop">Dừng</button></div></div>
         <div class="body" id="body">
           <p class="muted">Mail + OTP tự động · CAPTCHA bạn tự giải.</p>
@@ -930,6 +952,12 @@
       load: () => GM_getValue(KEY, null),
       save: state => GM_setValue(KEY, JSON.parse(JSON.stringify(state))),
       clear: () => GM_deleteValue(KEY),
+      readBrowserSession: () => {
+        try {
+          return {token: unsafeWindow.localStorage.getItem("token"),
+            userId: unsafeWindow.localStorage.getItem("userId")};
+        } catch { return null; }
+      },
       activateSession: async (session, {resumeTrial, signal}) => {
         check(signal);
         engine.log("Đăng ký thành công. Đang tự vào tài khoản VMOS…", "registered");
